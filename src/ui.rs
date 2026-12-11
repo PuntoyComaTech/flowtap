@@ -423,12 +423,16 @@ pub const FREE_TOKENED: [&str; 2] = [
     crate::payloads::rpc::IMAGE,
 ];
 
-/// Batchexecute RPCs Flow's page sends that read or log and never spend (seen 2026-12-11).
-/// Only consulted for a request flowtap cannot decode.
-pub const KNOWN_READS: [&str; 22] = [
-    "nzlxg", "HTrJv", "UpteDb", "Zzl0ze", "ngNC2", "jwpduf", "as29s", "o30O0e", "cPZSdc", "Yizz8d",
-    "QLXvEd", "NfrxTb", "KV2T2d", "xI9TVb", "WuwhI", "LPzVkd", "tRARke", "qJcgMc", "mrlkwd",
-    "yBhWQ", "ve2Lsc", "DTaVef",
+/// The free reads flowtap itself sends and documents (see `payloads::rpc`). Only consulted
+/// for a request with no body at all.
+pub const KNOWN_READS: [&str; 7] = [
+    crate::payloads::rpc::CREDITS,
+    crate::payloads::rpc::CATALOG,
+    crate::payloads::rpc::PROJECTS,
+    crate::payloads::rpc::PROJECT_CONTENTS,
+    crate::payloads::rpc::PROJECT_READ,
+    crate::payloads::rpc::POLL,
+    crate::payloads::rpc::RESULT,
 ];
 
 /// One request Flow's app tried to send while capturing.
@@ -461,45 +465,68 @@ pub struct CapturePolicy<'a> {
     pub abort: bool,
 }
 
-/// Classify one paused request from its decoded calls, the URL's `rpcids` and the raw body.
-/// With `abort`, anything that may spend and is not clearly the submit is blocked.
+/// What a paused request looks like to [`classify`].
+#[derive(Debug, Clone, Copy)]
+pub struct Paused<'a> {
+    pub decoded: &'a crate::wire::Decoded,
+    /// The URL's `rpcids` (comma separated).
+    pub url_rpcids: &'a str,
+    /// The raw body as CDP gave it (may be empty).
+    pub body: &'a str,
+    /// CDP's `request.hasPostData`.
+    pub has_post_data: bool,
+}
+
+/// Classify one paused request. With `abort`, anything that may spend and is not clearly
+/// the submit is blocked: a body that did not fully decode, a URL naming an RPC the body
+/// does not carry, a body CDP holds back (`hasPostData` without data), or an empty request
+/// to anything but a documented read.
 #[must_use]
-pub fn classify(
-    calls: &[(String, Value)],
-    url_rpcids: &str,
-    body: &str,
-    policy: &CapturePolicy<'_>,
-) -> Verdict {
-    if calls.is_empty() {
-        if !policy.abort {
+pub fn classify(r: &Paused<'_>, policy: &CapturePolicy<'_>) -> Verdict {
+    let named: Vec<&str> = r.url_rpcids.split(',').filter(|s| !s.is_empty()).collect();
+    let calls = &r.decoded.calls;
+    if policy.abort {
+        let block = |reason: String| Verdict::Block { reason };
+        if calls.is_empty() {
+            if !r.body.is_empty() || r.has_post_data {
+                return block(format!(
+                    "a request whose body flowtap cannot decode ({})",
+                    r.url_rpcids
+                ));
+            }
+            if named.is_empty() || named.iter().any(|n| !KNOWN_READS.contains(n)) {
+                return block(format!(
+                    "an empty request to an undocumented RPC ({})",
+                    r.url_rpcids
+                ));
+            }
             return Verdict::Pass;
         }
-        let named: Vec<&str> = url_rpcids.split(',').filter(|r| !r.is_empty()).collect();
-        if crate::wire::carries_token(body) {
-            return Verdict::Block {
-                reason: format!("an undecodable request carrying a reCAPTCHA token ({url_rpcids})"),
-            };
+        if !r.decoded.complete {
+            return block(format!(
+                "a batch with calls flowtap could not decode ({})",
+                r.url_rpcids
+            ));
         }
-        if let Some(r) = named.iter().find(|r| policy.billed.contains(r)) {
-            return Verdict::Block {
-                reason: format!("an undecodable request to the billed RPC {r}"),
-            };
+        if let Some(n) = named.iter().find(|n| !calls.iter().any(|(c, _)| c == *n)) {
+            return block(format!(
+                "a request naming {n}, which its body does not carry"
+            ));
         }
-        if named.is_empty() || named.iter().any(|r| !KNOWN_READS.contains(r)) {
-            return Verdict::Block {
-                reason: format!("an undecodable request to an unknown RPC ({url_rpcids})"),
-            };
-        }
+    } else if calls.is_empty() {
         return Verdict::Pass;
     }
-    let hit = calls.iter().find(|(r, p)| {
-        policy.billed.contains(&r.as_str())
-            || (crate::wire::has_token_pair(p) && !policy.free_tokened.contains(&r.as_str()))
+    let hit = calls.iter().find(|(rpc, p)| {
+        policy.billed.contains(&rpc.as_str())
+            || (crate::wire::has_token_pair(p) && !policy.free_tokened.contains(&rpc.as_str()))
     });
     match hit {
         Some((rpcid, payload)) => Verdict::Capture {
             rpcid: rpcid.clone(),
             payload: payload.clone(),
+        },
+        None if policy.abort && named.iter().any(|n| policy.billed.contains(n)) => Verdict::Block {
+            reason: format!("a request naming a billed RPC ({})", r.url_rpcids),
         },
         None => Verdict::Pass,
     }
@@ -522,9 +549,11 @@ pub async fn capture_billed(
     )
     .await?;
     let out = watch_paused(page, &mut events, policy, timeout, trigger).await;
-    if out.is_ok() {
+    if out.is_ok() && !policy.abort {
+        // The owner's let-through: the page stays usable.
         let _ = page.call("Fetch.disable", json!({})).await;
     } else {
+        // Aborting, or anything went wrong: nothing held may ever leave.
         page.close().await;
     }
     out
@@ -593,10 +622,21 @@ async fn watch_paused(
         let url_rpc = query("rpcids").unwrap_or_default();
         let source_path = query("source-path");
         let body = request_body(&ev.params);
-        let calls = crate::wire::decode_body(&body);
+        let decoded = crate::wire::decode_body_checked(&body);
+        let has_post_data = ev
+            .params
+            .pointer("/request/hasPostData")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let fail = json!({ "requestId": request_id, "errorReason": "Aborted" });
         let pass = json!({ "requestId": request_id });
-        match classify(&calls, &url_rpc, &body, policy) {
+        let paused = Paused {
+            decoded: &decoded,
+            url_rpcids: &url_rpc,
+            body: &body,
+            has_post_data,
+        };
+        match classify(&paused, policy) {
             Verdict::Pass => {
                 page.call("Fetch.continueRequest", pass).await?;
             }
@@ -690,76 +730,154 @@ mod tests {
         abort: true,
     };
 
+    fn decoded(calls: Vec<(&str, Value)>) -> crate::wire::Decoded {
+        crate::wire::Decoded {
+            calls: calls.into_iter().map(|(r, p)| (r.to_string(), p)).collect(),
+            complete: true,
+        }
+    }
+
+    fn verdict(
+        d: &crate::wire::Decoded,
+        rpcids: &str,
+        body: &str,
+        has_post_data: bool,
+        p: &CapturePolicy<'_>,
+    ) -> Verdict {
+        classify(
+            &Paused {
+                decoded: d,
+                url_rpcids: rpcids,
+                body,
+                has_post_data,
+            },
+            p,
+        )
+    }
+
     #[test]
     fn billed_submit_is_captured() {
-        let calls = vec![("jIps6".to_string(), json!([[1], [null, 22, [tok(), 1]]]))];
+        let d = decoded(vec![("jIps6", json!([[1], [null, 22, [tok(), 1]]]))]);
         assert!(matches!(
-            classify(&calls, "jIps6", "", &AUTO),
+            verdict(&d, "jIps6", "f.req=x", true, &AUTO),
             Verdict::Capture { rpcid, .. } if rpcid == "jIps6"
         ));
     }
 
     #[test]
     fn unknown_tokened_submit_is_captured_never_passed() {
-        let calls = vec![("zzNew1".to_string(), json!([{"ctx": [tok(), 1]}]))];
+        let d = decoded(vec![("zzNew1", json!([{"ctx": [tok(), 1]}]))]);
         assert!(matches!(
-            classify(&calls, "zzNew1", "", &AUTO),
+            verdict(&d, "zzNew1", "f.req=x", true, &AUTO),
             Verdict::Capture { .. }
         ));
     }
 
     #[test]
     fn free_tokened_rpcs_pass_only_in_a_manual_capture() {
-        let calls = vec![(
-            "ogiZ0b".to_string(),
-            json!([null, [[null, 22, [tok(), 1]]]]),
-        )];
-        assert_eq!(classify(&calls, "ogiZ0b", "", &MANUAL), Verdict::Pass);
+        let d = decoded(vec![("ogiZ0b", json!([null, [[null, 22, [tok(), 1]]]]))]);
+        assert_eq!(
+            verdict(&d, "ogiZ0b", "f.req=x", true, &MANUAL),
+            Verdict::Pass
+        );
         assert!(matches!(
-            classify(&calls, "ogiZ0b", "", &AUTO),
+            verdict(&d, "ogiZ0b", "f.req=x", true, &AUTO),
             Verdict::Capture { .. }
         ));
     }
 
     #[test]
     fn reads_pass() {
-        let calls = vec![("nzlxg".to_string(), json!([]))];
-        assert_eq!(classify(&calls, "nzlxg", "", &AUTO), Verdict::Pass);
+        let d = decoded(vec![("nzlxg", json!([]))]);
+        assert_eq!(verdict(&d, "nzlxg", "f.req=x", true, &AUTO), Verdict::Pass);
         // A long base64 string that is not a [token, 1] pair is not a token.
-        let upload = vec![("Zzl0ze".to_string(), json!(["projects/P", "A".repeat(400)]))];
-        assert_eq!(classify(&upload, "Zzl0ze", "", &AUTO), Verdict::Pass);
+        let d = decoded(vec![("Zzl0ze", json!(["projects/P", "A".repeat(400)]))]);
+        assert_eq!(verdict(&d, "Zzl0ze", "f.req=x", true, &AUTO), Verdict::Pass);
+        // An empty request to a documented read passes.
+        let none = crate::wire::Decoded::default();
+        assert_eq!(verdict(&none, "nzlxg", "", false, &AUTO), Verdict::Pass);
     }
 
     #[test]
-    fn undecodable_requests_fail_closed_when_aborting() {
-        let body = format!("garbage={}", tok());
+    fn a_partially_decoded_batch_cannot_hide_a_submit() {
+        // The URL names nzlxg and jIps6 but only nzlxg decoded.
+        let d = decoded(vec![("nzlxg", json!([]))]);
         assert!(matches!(
-            classify(&[], "nzlxg", &body, &AUTO),
+            verdict(&d, "nzlxg,jIps6", "f.req=x", true, &AUTO),
+            Verdict::Block { .. }
+        ));
+        // A call was dropped while decoding.
+        let mut partial = decoded(vec![("nzlxg", json!([]))]);
+        partial.complete = false;
+        assert!(matches!(
+            verdict(&partial, "nzlxg", "f.req=x", true, &AUTO),
+            Verdict::Block { .. }
+        ));
+    }
+
+    #[test]
+    fn bodies_flowtap_cannot_see_fail_closed_when_aborting() {
+        let none = crate::wire::Decoded::default();
+        // CDP says there is a body but did not hand it over.
+        assert!(matches!(
+            verdict(&none, "nzlxg", "", true, &AUTO),
+            Verdict::Block { .. }
+        ));
+        // A body that does not decode, whatever the URL says.
+        assert!(matches!(
+            verdict(&none, "nzlxg", "garbage", false, &AUTO),
             Verdict::Block { .. }
         ));
         assert!(matches!(
-            classify(&[], "jIps6", "x=1", &AUTO),
+            verdict(&none, "jIps6", "", false, &AUTO),
             Verdict::Block { .. }
         ));
         assert!(matches!(
-            classify(&[], "zzNew1", "x=1", &AUTO),
+            verdict(&none, "o30O0e", "", false, &AUTO),
             Verdict::Block { .. }
         ));
         assert!(matches!(
-            classify(&[], "", "x=1", &AUTO),
+            verdict(&none, "", "", false, &AUTO),
             Verdict::Block { .. }
         ));
-        assert!(matches!(
-            classify(&[], "nzlxg,jIps6", "x=1", &AUTO),
-            Verdict::Block { .. }
-        ));
-        // A known read the page sends with an empty body passes.
-        assert_eq!(classify(&[], "nzlxg", "x=1", &AUTO), Verdict::Pass);
         // Without abort (the owner's own let-through), nothing is blocked.
         let let_through = CapturePolicy {
             abort: false,
             ..AUTO
         };
-        assert_eq!(classify(&[], "jIps6", "x=1", &let_through), Verdict::Pass);
+        assert_eq!(
+            verdict(&none, "jIps6", "garbage", true, &let_through),
+            Verdict::Pass
+        );
+    }
+
+    #[test]
+    fn decode_reports_dropped_calls() {
+        let enc = |v: &Value| {
+            format!(
+                "f.req={}",
+                url::form_urlencoded::byte_serialize(v.to_string().as_bytes()).collect::<String>()
+            )
+        };
+        let good = enc(&json!([[
+            ["nzlxg", "[]", null, "generic"],
+            ["jIps6", "[1]", null, "generic"]
+        ]]));
+        let d = crate::wire::decode_body_checked(&good);
+        assert!(d.complete);
+        assert_eq!(d.calls.len(), 2);
+        let bad = enc(&json!([[
+            ["nzlxg", "[]", null, "generic"],
+            ["jIps6", "{not json", null, "generic"]
+        ]]));
+        let d = crate::wire::decode_body_checked(&bad);
+        assert!(!d.complete);
+        assert_eq!(d.calls.len(), 1);
+        assert!(!crate::wire::decode_body_checked("x=1").complete);
+        // Tokens are found by shape, not only by today's prefix.
+        assert!(crate::wire::carries_token(&format!(
+            "x=0dXY{}",
+            "a".repeat(120)
+        )));
     }
 }

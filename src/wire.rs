@@ -141,6 +141,53 @@ pub fn decode_freq(freq: &str) -> Vec<(String, Value)> {
     out
 }
 
+/// A request body decoded, with whether every batched call in it parsed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Decoded {
+    pub calls: Vec<(String, Value)>,
+    /// `f.req` parsed and no call in it was dropped.
+    pub complete: bool,
+}
+
+/// Decode a form-encoded request body, reporting dropped calls (`complete = false`).
+#[must_use]
+pub fn decode_body_checked(body: &str) -> Decoded {
+    let Some(freq) = url::form_urlencoded::parse(body.as_bytes())
+        .find(|(k, _)| k == "f.req")
+        .map(|(_, v)| v.into_owned())
+    else {
+        return Decoded::default();
+    };
+    let Ok(outer) = serde_json::from_str::<Value>(&freq) else {
+        return Decoded::default();
+    };
+    let Some(groups) = outer.as_array() else {
+        return Decoded::default();
+    };
+    let mut out = Decoded {
+        calls: Vec::new(),
+        complete: true,
+    };
+    for group in groups {
+        let Some(calls) = group.as_array() else {
+            out.complete = false;
+            continue;
+        };
+        for call in calls {
+            let rpcid = call.get(0).and_then(Value::as_str);
+            let inner = call
+                .get(1)
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            match (rpcid, inner) {
+                (Some(r), Some(p)) => out.calls.push((r.to_string(), p)),
+                _ => out.complete = false,
+            }
+        }
+    }
+    out
+}
+
 /// Decode a form-encoded request body into `(rpcid, payload)` pairs.
 #[must_use]
 pub fn decode_body(body: &str) -> Vec<(String, Value)> {
@@ -290,8 +337,9 @@ pub fn carries_token(body: &str) -> bool {
     if !calls.is_empty() {
         return calls.iter().any(|(_, p)| has_token_pair(p));
     }
-    let re =
-        RE.get_or_init(|| regex::Regex::new(r"0cAF[A-Za-z0-9_-]{100,}").expect("static regex"));
+    // reCAPTCHA Enterprise tokens start with "0" and a letter ("0cAF..." today).
+    let re = RE
+        .get_or_init(|| regex::Regex::new(r"0[A-Za-z][A-Za-z0-9_-]{100,}").expect("static regex"));
     re.is_match(body) || url::form_urlencoded::parse(body.as_bytes()).any(|(_, v)| re.is_match(&v))
 }
 
