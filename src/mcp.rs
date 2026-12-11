@@ -1,7 +1,8 @@
 //! MCP server over stdio (official Rust SDK, `rmcp`).
 //!
 //! `flowtap mcp --no-spend` registers no tool that can spend credits: edit, t2v, i2v and r2v
-//! are left out and `upscale` refuses the billed 4K scale.
+//! are left out and `upscale` refuses the billed 4K scale. `image` stays: it refuses any model
+//! Flow's live catalog does not price at 0 credits.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -9,7 +10,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use flowtap::config::SessionSource;
-use flowtap::{Aspect, Config, Flow, GenRequest, Mode, Model, Resolution, Scale, UpscaleRequest};
+use flowtap::{
+    Aspect, Config, Flow, GenRequest, ImageRequest, Mode, Model, Resolution, Scale, UpscaleRequest,
+};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
@@ -124,6 +127,44 @@ struct UpscaleArg {
     scale: Option<String>,
     project: Option<String>,
     out: Option<String>,
+}
+
+/// One Nano Banana image request (free).
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ImageArg {
+    /// What to make.
+    prompt: String,
+    /// Reference images (local paths or Flow media ids), up to 10.
+    references: Option<Vec<String>>,
+    /// "9:16" (default), "1:1" or "16:9".
+    aspect: Option<String>,
+    /// Images to make, 1-4 (default 1).
+    count: Option<u8>,
+    /// "nano-banana-3" (default), "nano-banana-2.1", "nano-banana-2-lite", "nano-banana-pro".
+    model: Option<String>,
+    /// "4k" (default) or "1k".
+    size: Option<String>,
+    /// Reasoning level: "low", "medium" (default) or "high".
+    thinking: Option<String>,
+    project: Option<String>,
+    /// Output file (one image) or directory (several).
+    out: Option<String>,
+    /// Plan only (catalog price, tier, uploads); sends nothing.
+    dry_run: Option<bool>,
+}
+
+fn to_image_request(a: ImageArg) -> flowtap::Result<ImageRequest> {
+    Ok(ImageRequest {
+        prompt: a.prompt,
+        references: a.references.unwrap_or_default(),
+        aspect: a.aspect.as_deref().unwrap_or("9:16").parse()?,
+        count: a.count.unwrap_or(1),
+        model: a.model.as_deref().unwrap_or("nano-banana-3").parse()?,
+        size: a.size.as_deref().unwrap_or("4k").parse()?,
+        thinking: a.thinking.as_deref().unwrap_or("medium").parse()?,
+        project: a.project,
+        out: a.out.map(Into::into),
+    })
 }
 
 /// One generation. Unused fields are ignored by the mode.
@@ -419,6 +460,25 @@ impl Server {
                 })
                 .await,
         )
+    }
+
+    #[tool(
+        description = "Generate images with Nano Banana and download them. Free: refused unless Flow's live catalog prices the model at 0 credits on this account's tier (so it is available with --no-spend). dry_run plans only."
+    )]
+    async fn image(
+        &self,
+        Parameters(a): Parameters<ImageArg>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let _g = self.enter().await;
+        let dry_run = a.dry_run.unwrap_or(false);
+        let req = match to_image_request(a) {
+            Ok(r) => r,
+            Err(e) => return fail(&e),
+        };
+        if dry_run {
+            return done(self.flow.image_plan(&req).await);
+        }
+        done(self.flow.image(req).await)
     }
 
     #[tool(description = "Download a clip (a job id or media id) as mp4. Free.")]
