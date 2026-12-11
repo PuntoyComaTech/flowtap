@@ -843,7 +843,7 @@ impl Flow {
         Ok(self.ledger.setting("upload_terms_accepted_at")?.is_some())
     }
 
-    fn require_upload_terms(&self) -> Result<()> {
+    pub(crate) fn require_upload_terms(&self) -> Result<()> {
         if self.upload_terms_accepted()? {
             return Ok(());
         }
