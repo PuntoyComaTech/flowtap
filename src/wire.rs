@@ -246,6 +246,8 @@ pub struct Record {
     pub prompt: Option<String>,
     /// Creation time, unix seconds.
     pub created: Option<i64>,
+    /// Whether the record carries a MEDIA_INFO block (slot 7): clips do, images do not.
+    pub has_media_info: bool,
 }
 
 impl Record {
@@ -262,11 +264,12 @@ impl Record {
     pub fn is_failed(&self) -> bool {
         self.status.is_some() && !self.is_done() && !self.is_running() && !self.is_stub()
     }
-    /// Whether this record is a video (a video model key, or an aspect slot).
+    /// Whether this record is a video (a video model key, or a MEDIA_INFO block).
     pub fn is_video(&self) -> bool {
-        self.model_key.as_deref().is_some_and(|k| {
-            ["veo_", "omni_", "models/omni_", "macaron_cookie_", "abra_"].iter().any(|p| k.starts_with(p))
-        })
+        self.has_media_info
+            || self.model_key.as_deref().is_some_and(|k| {
+                ["veo_", "omni_", "models/omni_", "macaron_cookie_", "abra_"].iter().any(|p| k.starts_with(p))
+            })
     }
 }
 
@@ -309,6 +312,7 @@ pub fn decode_record(node: &[Value]) -> Record {
         aspect_slot: at(&n, &[5, 6, 1, 0, 4]).and_then(Value::as_i64),
         prompt: at(&n, &[5, 1]).and_then(Value::as_str).map(str::to_string),
         created: at(&n, &[5, 0, 0]).and_then(Value::as_i64),
+        has_media_info: node.get(7).is_some_and(Value::is_array),
     }
 }
 

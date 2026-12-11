@@ -231,5 +231,9 @@ the built-in one.
   `ui` error. The upload is cached per file and project.
 - Google may ask the account to "confirm it's you"; flowtap then reports a session error and
   the owner runs `flowtap session login`.
+- One flowtap process owns a browser profile at a time (others wait up to 2 minutes, then
+  report `busy`). If the MCP server and the factory daemon run side by side, give one of them
+  its own profile (`FLOWTAP_PROFILE_DIR=... flowtap session ensure`), or let the MCP server's
+  browser idle out (`browser.idle_close_s`).
 - Batchexecute RPC ids and payloads are private and change without notice; `flowtap doctor`
   and `flowtap capture` are the tools to notice and recover.

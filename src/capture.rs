@@ -80,12 +80,16 @@ impl Flow {
         };
         // Learn which ids are what from the project listing.
         let items = self.media(project).await.unwrap_or_default();
-        let known = KnownIds {
+        let mut known = KnownIds {
             project: project.to_string(),
             video_workflows: items.iter().filter(|i| i.kind == "video").map(|i| i.workflow_id.clone()).collect(),
             video_media: items.iter().filter(|i| i.kind == "video").map(|i| i.media_id.clone()).collect(),
             image_media: items.iter().filter(|i| i.kind == "image").map(|i| i.media_id.clone()).collect(),
         };
+        if captured.rpcid == rpc::EDIT {
+            let pairs: Vec<(String, String)> = items.iter().map(|i| (i.workflow_id.clone(), i.media_id.clone())).collect();
+            pin_edit_ids(&captured.payload, captured.source_path.as_deref(), &pairs, &mut known);
+        }
         self.close().await;
         let (payload, report) = template::templatize(&captured.payload, &known);
         let mode = mode_of(&captured.rpcid);
@@ -119,6 +123,40 @@ impl Flow {
     }
 }
 
+/// Flow's edit request names its source clip at `entry[0][1]` (a workflow id) and its
+/// reference images at `entry[8][*][1]` (gflow-cli's request check reads them there). Pin
+/// those by position, whatever the listing says the items are: an uploaded clip may carry no
+/// model key in the listing.
+fn pin_edit_ids(payload: &serde_json::Value, source_path: Option<&str>, pairs: &[(String, String)], known: &mut KnownIds) {
+    let entry = crate::wire::at(payload, &[0, 0]);
+    let unpin = |k: &mut KnownIds, id: &str| {
+        k.video_workflows.retain(|x| x != id);
+        k.video_media.retain(|x| x != id);
+        k.image_media.retain(|x| x != id);
+    };
+    if let Some(wf) = entry.and_then(|e| crate::wire::at(e, &[0, 1])).and_then(serde_json::Value::as_str) {
+        unpin(known, wf);
+        known.video_workflows.push(wf.to_string());
+        let media = pairs
+            .iter()
+            .find(|(w, _)| w == wf)
+            .map(|(_, m)| m.clone())
+            .or_else(|| source_path.and_then(|p| p.split("/edit/").nth(1)).map(|m| m.trim_matches('/').to_string()));
+        if let Some(m) = media.filter(|m| crate::wire::is_uuid(m)) {
+            unpin(known, &m);
+            known.video_media.push(m);
+        }
+    }
+    if let Some(refs) = entry.and_then(|e| e.get(8)).and_then(serde_json::Value::as_array) {
+        for r in refs {
+            if let Some(id) = r.get(1).and_then(serde_json::Value::as_str) {
+                unpin(known, id);
+                known.image_media.push(id.to_string());
+            }
+        }
+    }
+}
+
 fn contains_each(v: &serde_json::Value) -> bool {
     match v {
         serde_json::Value::Object(o) => o.contains_key("$each"),
@@ -130,6 +168,23 @@ fn contains_each(v: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_ids_are_pinned_by_position() {
+        let wf = "11111111-1111-1111-1111-111111111111";
+        let media = "22222222-2222-2222-2222-222222222222";
+        let r1 = "33333333-3333-3333-3333-333333333333";
+        let payload = json!([[[[null, wf], [null, null, [[["x y"]]]], "macaron_cookie_edit_360p", 1, null, [null, media, null, null, "AAAAAAAA-0000-0000-0000-000000000001"], null, null, [[null, r1]]]]]);
+        // The listing calls the uploaded clip an image (no model key) and knows no reference.
+        let mut known = KnownIds { project: "P".into(), image_media: vec![media.into()], ..Default::default() };
+        pin_edit_ids(&payload, Some("/project/P/edit/22222222-2222-2222-2222-222222222222"), &[], &mut known);
+        assert_eq!(known.video_workflows, vec![wf.to_string()]);
+        assert_eq!(known.video_media, vec![media.to_string()]);
+        assert_eq!(known.image_media, vec![r1.to_string()]);
+        let (tpl, report) = crate::template::templatize(&payload, &known);
+        assert!(report.source_workflow_found && report.source_media_found);
+        assert_eq!(tpl[0][0][8], json!({"$each": "REFS", "item": [null, "{{REF}}"], "empty": null}));
+    }
 
     #[test]
     fn kinds() {

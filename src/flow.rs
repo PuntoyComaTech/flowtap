@@ -1322,6 +1322,7 @@ impl Flow {
                     aspect_slot: Some(aspect),
                     prompt: None,
                     created: None,
+                    has_media_info: false,
                 })
             }
             SubmitOutcome::Refused { code, reasons } => Err(Error::Rejected {
@@ -1399,6 +1400,7 @@ impl Flow {
             aspect_slot: None,
             prompt: None,
             created: None,
+            has_media_info: false,
         };
         match self.finish(&job, &project, &record, download, out).await {
             Ok(r) => Ok(r),
@@ -1521,7 +1523,7 @@ pub fn parse_media(frame: &Value) -> Vec<MediaItem> {
         if out.iter().any(|m| m.workflow_id == r.workflow_id) {
             continue;
         }
-        let video = r.is_video() || r.aspect_slot.is_some() && r.model_key.is_some();
+        let video = r.is_video();
         let (caption, cur) = current
             .get(&r.media_id)
             .or_else(|| current.get(&r.workflow_id))
