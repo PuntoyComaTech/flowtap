@@ -95,6 +95,9 @@ pub struct Job {
     pub error_kind: Option<String>,
     pub error_detail: Option<String>,
     pub attempts: i64,
+    /// Which `begin` call owns a planned row: only that caller may mark it submitting.
+    #[serde(default)]
+    pub claim: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub submitted_at: Option<String>,
@@ -192,6 +195,24 @@ pub fn now_rfc3339() -> String {
         .unwrap_or_default()
 }
 
+fn parse_rfc3339(s: &str) -> Option<time::OffsetDateTime> {
+    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
+}
+
+/// Seconds from `a` to `b` (both RFC 3339); a large number when either does not parse.
+fn seconds_between(a: &str, b: &str) -> i64 {
+    match (parse_rfc3339(a), parse_rfc3339(b)) {
+        (Some(a), Some(b)) => (b - a).whole_seconds(),
+        _ => i64::MAX,
+    }
+}
+
+fn rfc3339_seconds_ago(s: i64) -> String {
+    (time::OffsetDateTime::now_utc() - time::Duration::seconds(s))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
 /// Today's local date (the day a cap counts against).
 #[must_use]
 pub fn today() -> String {
@@ -222,6 +243,21 @@ fn hex<'a>(bytes: impl Iterator<Item = &'a u8>) -> String {
     })
 }
 
+/// A planned row older than this, never marked submitting, belongs to a caller that died:
+/// nothing was sent for it, so a new caller may take it over.
+pub const STALE_PLANNED_S: i64 = 3600;
+
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    let has_claim: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'claim'")?
+        .exists([])?;
+    if !has_claim {
+        conn.execute_batch("ALTER TABLE jobs ADD COLUMN claim TEXT")?;
+    }
+    Ok(())
+}
+
 fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
     let state: String = r.get("state")?;
     let req: String = r.get("request_json")?;
@@ -245,6 +281,7 @@ fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         error_kind: r.get("error_kind")?,
         error_detail: r.get("error_detail")?,
         attempts: r.get("attempts")?,
+        claim: r.get("claim")?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
         submitted_at: r.get("submitted_at")?,
@@ -261,7 +298,7 @@ impl Ledger {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
-        conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Ledger {
             conn: Mutex::new(conn),
         })
@@ -270,7 +307,7 @@ impl Ledger {
     /// An in-memory ledger (tests).
     pub fn in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Ledger {
             conn: Mutex::new(conn),
         })
@@ -297,10 +334,16 @@ impl Ledger {
 
     /// Record (or find) a job before it is sent. Enforces the caps.
     ///
-    /// * same key, already sent: `AlreadySent` (never submit again);
+    /// One `BEGIN IMMEDIATE` transaction (a write lock across processes) decides:
     /// * same key, done: `AlreadyDone`;
-    /// * same key, refused or only planned: retry on the same row;
+    /// * same key, already sent (or failed, or unknown): `AlreadySent`, never submit again;
+    /// * same key, planned by another live caller: `Busy`;
+    /// * same key, refused (or planned by a caller that died): retry on the same row;
     /// * otherwise a new row.
+    ///
+    /// The day cap counts what may have been spent plus rows other callers are about to
+    /// send (fresh planned rows), so two callers cannot both pass it with one slot left.
+    /// A `Submit` carries a fresh `claim`; only that claim can mark the row submitting.
     pub fn begin(&self, new: &NewJob<'_>, per_call_cap: u32, per_day_cap: u32) -> Result<Begin> {
         let NewJob {
             key,
@@ -310,68 +353,102 @@ impl Ledger {
             request,
             quote,
         } = *new;
-        if let Some(existing) = self.by_key(key)? {
-            match existing.state {
-                State::Done => return Ok(Begin::AlreadyDone(existing)),
-                s if s.is_sent() => return Ok(Begin::AlreadySent(existing)),
+        let q = quote.unwrap_or(0);
+        let req = serde_json::to_string(request)?;
+        let now = now_rfc3339();
+        let day = today();
+        let claim = uuid::Uuid::new_v4().to_string();
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing = tx
+            .query_row(
+                "SELECT * FROM jobs WHERE idempotency_key = ?1",
+                params![key],
+                row_to_job,
+            )
+            .optional()?;
+        if let Some(job) = &existing {
+            match job.state {
+                State::Done => return Ok(Begin::AlreadyDone(job.clone())),
+                s if s.is_sent() => return Ok(Begin::AlreadySent(job.clone())),
+                State::Planned if seconds_between(&job.updated_at, &now) < STALE_PLANNED_S => {
+                    return Err(Error::Busy(format!(
+                        "job {} with this idempotency key is being prepared by another call",
+                        job.id
+                    )));
+                }
                 _ => {}
             }
         }
-        let q = quote.unwrap_or(0);
         if q > per_call_cap {
             return Err(Error::SpendCap(format!(
                 "this call is quoted at {q} credits; the per-call cap is {per_call_cap}"
             )));
         }
-        let spent = self.spent_today()?;
-        if spent + i64::from(q) > i64::from(per_day_cap) {
+        let committed: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(COALESCE(charged_credits, quoted_credits, 0)), 0) FROM jobs \
+             WHERE day = ?1 AND idempotency_key != ?2 AND (\
+               state IN ('submitting','running','done','failed','indeterminate') \
+               OR (state = 'planned' AND updated_at >= ?3))",
+            params![day, key, rfc3339_seconds_ago(STALE_PLANNED_S)],
+            |r| r.get(0),
+        )?;
+        if committed + i64::from(q) > i64::from(per_day_cap) {
             return Err(Error::SpendCap(format!(
-                "today {spent} credits are spent or pending; {q} more would pass the daily cap of {per_day_cap}"
+                "today {committed} credits are spent or about to be; {q} more would pass the daily cap of {per_day_cap}"
             )));
         }
-        let now = now_rfc3339();
-        let conn = self.lock();
-        let req = serde_json::to_string(request)?;
-        let existing: Option<String> = conn
-            .query_row(
-                "SELECT id FROM jobs WHERE idempotency_key = ?1",
-                params![key],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let id = if let Some(id) = existing {
-            conn.execute(
+        let id = if let Some(job) = existing {
+            // Only a refused row, or a planned row its caller abandoned, is taken over.
+            let n = tx.execute(
                 "UPDATE jobs SET state='planned', quoted_credits=?2, error_kind=NULL, error_detail=NULL, \
-                 day=?3, updated_at=?4 WHERE id=?1",
-                params![id, quote, today(), now],
+                 day=?3, updated_at=?4, claim=?5 WHERE id=?1 AND state IN ('refused','planned') \
+                 AND updated_at=?6",
+                params![job.id, quote, day, now, claim, job.updated_at],
             )?;
-            id
+            if n != 1 {
+                return Err(Error::Busy(format!(
+                    "job {} changed under this call",
+                    job.id
+                )));
+            }
+            job.id
         } else {
             let id = uuid::Uuid::new_v4().to_string();
-            conn.execute(
+            tx.execute(
                 "INSERT INTO jobs (id, idempotency_key, kind, state, project_id, model_key, request_json, \
-                 quoted_credits, day, created_at, updated_at) VALUES (?1,?2,?3,'planned',?4,?5,?6,?7,?8,?9,?9)",
-                params![id, key, kind, project_id, model_key, req, quote, today(), now],
+                 quoted_credits, day, created_at, updated_at, claim) \
+                 VALUES (?1,?2,?3,'planned',?4,?5,?6,?7,?8,?9,?9,?10)",
+                params![id, key, kind, project_id, model_key, req, quote, day, now, claim],
             )?;
             id
         };
-        drop(conn);
-        self.event(&id, "planned", None)?;
-        let job = self
-            .get(&id)?
-            .ok_or_else(|| Error::Ledger("job vanished".into()))?;
+        tx.execute(
+            "INSERT INTO events (job_id, at, kind, detail) VALUES (?1, ?2, 'planned', NULL)",
+            params![id, now],
+        )?;
+        let job = tx.query_row("SELECT * FROM jobs WHERE id = ?1", params![id], row_to_job)?;
+        tx.commit()?;
         Ok(Begin::Submit(job))
     }
 
-    /// Mark a job as being sent (call right before the billed request; durable on return).
-    pub fn mark_submitting(&self, id: &str, balance_before: Option<i64>) -> Result<()> {
+    /// Mark a job as being sent: call right before the billed request; durable on return.
+    /// Only the caller holding the row's `claim`, on a planned row, gets through; anyone
+    /// else gets an error and must not send.
+    pub fn mark_submitting(&self, job: &Job, balance_before: Option<i64>) -> Result<()> {
         let now = now_rfc3339();
-        self.lock().execute(
+        let n = self.lock().execute(
             "UPDATE jobs SET state='submitting', attempts=attempts+1, balance_before=COALESCE(?2, balance_before), \
-             submitted_at=?3, updated_at=?3 WHERE id=?1",
-            params![id, balance_before, now],
+             submitted_at=?3, updated_at=?3 WHERE id=?1 AND state='planned' AND claim IS ?4",
+            params![job.id, balance_before, now, job.claim],
         )?;
-        self.event(id, "submitting", None)
+        if n != 1 {
+            return Err(Error::Busy(format!(
+                "job {} is no longer this call's to send (another call took it or sent it)",
+                job.id
+            )));
+        }
+        self.event(&job.id, "submitting", None)
     }
 
     /// Flow accepted the job.
@@ -397,6 +474,45 @@ impl Ledger {
             params![id, state.as_str(), kind, detail, now_rfc3339()],
         )?;
         self.event(id, state.as_str(), None)
+    }
+
+    /// [`Ledger::mark`] only while the row still carries `job`'s claim (another call may have
+    /// taken an abandoned row over); a no-op otherwise.
+    pub fn mark_claimed(&self, job: &Job, state: State, error: Option<&Error>) -> Result<()> {
+        let (kind, detail) = match error {
+            Some(e) => (
+                Some(e.kind().to_string()),
+                Some(crate::redact::redact(&e.to_string())),
+            ),
+            None => (None, None),
+        };
+        let n = self.lock().execute(
+            "UPDATE jobs SET state=?2, error_kind=?3, error_detail=?4, updated_at=?5 WHERE id=?1 AND claim IS ?6",
+            params![job.id, state.as_str(), kind, detail, now_rfc3339(), job.claim],
+        )?;
+        if n == 1 {
+            self.event(&job.id, state.as_str(), None)?;
+        }
+        Ok(())
+    }
+
+    /// Re-open a job quoted at 0 credits (a free export Flow lost) so it can be sent again
+    /// with a fresh claim. Refused for anything quoted above 0.
+    pub fn reopen_free(&self, job: &Job) -> Result<Job> {
+        let claim = uuid::Uuid::new_v4().to_string();
+        let n = self.lock().execute(
+            "UPDATE jobs SET state='planned', claim=?2, updated_at=?3 WHERE id=?1 \
+             AND COALESCE(quoted_credits, 0) = 0 AND state != 'planned'",
+            params![job.id, claim, now_rfc3339()],
+        )?;
+        if n != 1 {
+            return Err(Error::Indeterminate {
+                detail: format!("job {} cannot be sent again (not free, or in use)", job.id),
+            });
+        }
+        self.event(&job.id, "reopened", None)?;
+        self.get(&job.id)?
+            .ok_or_else(|| Error::Ledger("job vanished".into()))
     }
 
     /// Record the finished result.
@@ -586,7 +702,7 @@ mod tests {
         let Begin::Submit(job) = begin(&l, "a", 8).unwrap() else {
             panic!()
         };
-        l.mark_submitting(&job.id, Some(100)).unwrap();
+        l.mark_submitting(&job, Some(100)).unwrap();
         // A crash here: the retry finds the job already sent.
         match begin(&l, "a", 8).unwrap() {
             Begin::AlreadySent(j) => assert_eq!(j.id, job.id),
@@ -609,7 +725,7 @@ mod tests {
         let Begin::Submit(job) = begin(&l, "b", 8).unwrap() else {
             panic!()
         };
-        l.mark_submitting(&job.id, None).unwrap();
+        l.mark_submitting(&job, None).unwrap();
         l.mark(
             &job.id,
             State::Refused,
@@ -634,7 +750,7 @@ mod tests {
             let Begin::Submit(j) = begin(&l, &format!("k{i}"), 45).unwrap() else {
                 panic!()
             };
-            l.mark_submitting(&j.id, None).unwrap();
+            l.mark_submitting(&j, None).unwrap();
         }
         assert_eq!(l.spent_today().unwrap(), 90);
         assert!(matches!(begin(&l, "k3", 20), Err(Error::SpendCap(_))));
@@ -651,7 +767,7 @@ mod tests {
         let Begin::Submit(j) = begin(&l, "p", 1).unwrap() else {
             panic!()
         };
-        l.mark_submitting(&j.id, None).unwrap();
+        l.mark_submitting(&j, None).unwrap();
         assert_eq!(l.pending().unwrap().len(), 1);
         l.upload_store("sha", "P", "image", "M1", None, "a.png")
             .unwrap();
@@ -678,5 +794,127 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_eq!(a.len(), 32);
+    }
+
+    /// Two ledgers on one file stand for two processes.
+    fn shared() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.sqlite3");
+        Ledger::open(&path).unwrap();
+        (dir, path)
+    }
+
+    fn begin_on(path: &Path, key: &str, quote: u32, day_cap: u32) -> Result<Begin> {
+        let l = Ledger::open(path)?;
+        let req = json!({"k": key});
+        l.begin(
+            &NewJob {
+                key,
+                kind: "edit",
+                project_id: Some("P"),
+                model_key: Some("k"),
+                request: &req,
+                quote: Some(quote),
+            },
+            100,
+            day_cap,
+        )
+    }
+
+    /// Run `f` on `n` threads at once; return how many sends got through.
+    fn race(n: usize, f: impl Fn(usize) -> bool + Send + Sync + 'static) -> usize {
+        let f = std::sync::Arc::new(f);
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(n));
+        let handles: Vec<_> = (0..n)
+            .map(|i| {
+                let (f, gate) = (std::sync::Arc::clone(&f), std::sync::Arc::clone(&gate));
+                std::thread::spawn(move || {
+                    gate.wait();
+                    f(i)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| usize::from(h.join().unwrap()))
+            .sum()
+    }
+
+    #[test]
+    fn two_callers_with_one_key_never_both_send() {
+        for _ in 0..20 {
+            let (_dir, path) = shared();
+            let p = path.clone();
+            let sent = race(4, move |_| {
+                let Ok(Begin::Submit(job)) = begin_on(&p, "same", 6, 600) else {
+                    return false;
+                };
+                Ledger::open(&p)
+                    .unwrap()
+                    .mark_submitting(&job, None)
+                    .is_ok()
+            });
+            assert_eq!(sent, 1);
+        }
+    }
+
+    #[test]
+    fn callers_straddling_the_day_cap_never_both_send() {
+        for _ in 0..20 {
+            let (_dir, path) = shared();
+            let p = path.clone();
+            // 60 + 60 > 100: only one of two different requests may go out.
+            let sent = race(2, move |i| {
+                let Ok(Begin::Submit(job)) = begin_on(&p, &format!("k{i}"), 60, 100) else {
+                    return false;
+                };
+                Ledger::open(&p)
+                    .unwrap()
+                    .mark_submitting(&job, None)
+                    .is_ok()
+            });
+            assert_eq!(sent, 1);
+        }
+    }
+
+    #[test]
+    fn only_the_claim_holder_marks_submitting() {
+        let l = Ledger::in_memory().unwrap();
+        let Begin::Submit(job) = begin(&l, "c", 5).unwrap() else {
+            panic!()
+        };
+        // A second caller sees a fresh planned row: busy, nothing to send.
+        assert!(matches!(begin(&l, "c", 5), Err(Error::Busy(_))));
+        let mut other = job.clone();
+        other.claim = Some("someone else".into());
+        assert!(matches!(
+            l.mark_submitting(&other, None),
+            Err(Error::Busy(_))
+        ));
+        l.mark_submitting(&job, None).unwrap();
+        // Twice is refused too: the row is no longer planned.
+        assert!(matches!(l.mark_submitting(&job, None), Err(Error::Busy(_))));
+    }
+
+    #[test]
+    fn an_abandoned_planned_row_is_taken_over() {
+        let l = Ledger::in_memory().unwrap();
+        let Begin::Submit(job) = begin(&l, "d", 5).unwrap() else {
+            panic!()
+        };
+        l.lock()
+            .execute(
+                "UPDATE jobs SET updated_at = '2000-01-01T00:00:00Z' WHERE id = ?1",
+                params![job.id],
+            )
+            .unwrap();
+        let Begin::Submit(again) = begin(&l, "d", 5).unwrap() else {
+            panic!()
+        };
+        assert_eq!(again.id, job.id);
+        assert_ne!(again.claim, job.claim);
+        // The old caller lost its claim and cannot send.
+        assert!(l.mark_submitting(&job, None).is_err());
+        l.mark_submitting(&again, None).unwrap();
     }
 }

@@ -294,6 +294,9 @@ impl Input {
     }
 }
 
+/// How long a fresh upload may take to process before an edit gives up (nothing sent).
+pub const PROCESSING_TIMEOUT_S: u64 = 300;
+
 const SESSION_HINT: &str =
     "run `flowtap session ensure` (imports a session) or `flowtap session login`";
 
@@ -972,8 +975,23 @@ impl Flow {
     /// Plan a generation: shape, price, caps. Spends nothing and uploads nothing.
     pub async fn plan(&self, req: &GenRequest) -> Result<Plan> {
         let prepared = self.prepare(req).await?;
-        let balance = self.credits().await.ok().map(|c| c.credits);
         let mut blocked = Vec::new();
+        let balance = match self.credits().await {
+            Ok(c) => Some(c.credits),
+            Err(e) => {
+                blocked.push(format!(
+                    "the balance could not be read ({})",
+                    crate::redact::redact(&e.to_string())
+                ));
+                None
+            }
+        };
+        if !prepared.catalog_read {
+            blocked.push(format!(
+                "Flow's catalog could not be read, so the price is not confirmed: {}",
+                prepared.quote_source
+            ));
+        }
         let (rpc_name, shape, shape_note) = match &prepared.template {
             Ok(t) => (t.rpc.clone(), Some(t.origin), t.note.clone()),
             Err(e) => (String::new(), None, e.to_string()),
@@ -1113,10 +1131,13 @@ impl Flow {
                 _ => self.cfg.defaults.aspect.parse()?,
             },
         };
+        if req.mode == Mode::Edit && req.duration_s.is_some() {
+            return Err(Error::InvalidInput(
+                "an edit lasts as long as its source clip; drop the duration".into(),
+            ));
+        }
         let duration = match req.mode {
-            Mode::Edit => req
-                .duration_s
-                .or(src_info.map(|i| whole_seconds(i.duration_s))),
+            Mode::Edit => src_info.map(|i| whole_seconds(i.duration_s)),
             _ if model == Model::Veo31Lite => None,
             _ => Some(
                 req.duration_s
@@ -1160,8 +1181,15 @@ impl Flow {
                 None => (estimate, "estimate (catalog lists no price)".into()),
             },
             Err(Error::Unsupported(m)) => return Err(Error::Unsupported(m)),
-            Err(_) => (estimate, "estimate (catalog unreadable)".into()),
+            Err(e) => (
+                estimate,
+                format!(
+                    "estimate only: catalog unreadable ({})",
+                    crate::redact::redact(&e.to_string())
+                ),
+            ),
         };
+        let catalog_read = !quote_source.starts_with("estimate only");
         let per_call_cap = req
             .max_credits
             .unwrap_or(self.cfg.spend.max_credits_per_call);
@@ -1190,6 +1218,7 @@ impl Flow {
             )
         });
         Ok(Prepared {
+            catalog_read,
             model,
             resolution,
             aspect,
@@ -1210,7 +1239,20 @@ impl Flow {
 
     /// Run a generation: plan, record, upload, submit once, poll, download.
     pub async fn generate(&self, req: GenRequest) -> Result<JobResult> {
+        // An explicit key that already finished needs nothing else: no reads, no uploads.
+        if let Some(key) = &req.idempotency_key
+            && let Some(j) = self.ledger.by_key(key)?
+            && j.state == State::Done
+        {
+            return self.reuse_done(j, req.download, req.out.as_deref()).await;
+        }
         let mut p = self.prepare(&req).await?;
+        if !p.catalog_read {
+            return Err(Error::Unsupported(format!(
+                "refusing to spend without Flow's live price ({})",
+                p.quote_source
+            )));
+        }
         let template = std::mem::replace(&mut p.template, Err(Error::Config("taken".into())))?;
         if template.origin == Origin::Unverified && !req.allow_unverified_shape {
             return Err(Error::UnverifiedShape {
@@ -1228,6 +1270,13 @@ impl Flow {
             "resolution": p.resolution.as_str(), "duration_s": p.duration, "source": req.source_video,
             "start_image": req.start_image, "references": req.references, "shape": template.origin,
         });
+        // The generation slot first: a caller waiting for it holds no planned row.
+        let slot = crate::slots::acquire(
+            &self.cfg.locks_dir(),
+            self.cfg.spend.concurrency,
+            Duration::from_secs(1800),
+        )
+        .await?;
         let begin = self.ledger.begin(
             &NewJob {
                 key: &p.idem,
@@ -1242,22 +1291,11 @@ impl Flow {
         )?;
         let job = match begin {
             Begin::AlreadyDone(j) => {
-                let mut j = j;
-                if req.download
-                    && j.output_path
-                        .as_deref()
-                        .is_none_or(|o| !Path::new(o).exists())
-                {
-                    let out = self.output_path(&j, req.out.as_deref());
-                    if let (Some(wf), Some(_)) = (&j.workflow_id, &j.media_id) {
-                        let path = self.download_workflow(wf, &project, &out, None).await?;
-                        self.ledger.set_output(&j.id, &path.display().to_string())?;
-                        j.output_path = Some(path.display().to_string());
-                    }
-                }
-                return Ok(JobResult::from_job(&j, true));
+                drop(slot);
+                return self.reuse_done(j, req.download, req.out.as_deref()).await;
             }
             Begin::AlreadySent(j) => {
+                drop(slot);
                 return self
                     .resume_job(&j.id, req.download, req.out.as_deref())
                     .await
@@ -1268,13 +1306,8 @@ impl Flow {
             }
             Begin::Submit(j) => j,
         };
-        let _slot = crate::slots::acquire(
-            &self.cfg.locks_dir(),
-            self.cfg.spend.concurrency,
-            Duration::from_secs(1800),
-        )
-        .await?;
         let outcome = self.run_job(&job, &req, &p, &template, &project).await;
+        drop(slot);
         match outcome {
             Ok(r) => Ok(r),
             Err(e) => {
@@ -1294,10 +1327,52 @@ impl Flow {
                         _ => State::Indeterminate,
                     },
                 };
-                self.ledger.mark(&job.id, state, Some(&e))?;
+                // Only while the row is still this call's (a lost claim means another call
+                // owns it now).
+                self.ledger.mark_claimed(&job, state, Some(&e))?;
                 Err(e)
             }
         }
+    }
+
+    /// A finished job found again: download it if its file is gone, copy it to `out` when
+    /// another path is asked for. Never sends anything billed.
+    async fn reuse_done(
+        &self,
+        mut j: Job,
+        download: bool,
+        out: Option<&Path>,
+    ) -> Result<JobResult> {
+        if download {
+            let have = j
+                .output_path
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|p| p.exists());
+            match (have, out) {
+                (Some(src), Some(dst)) if src != dst => {
+                    if let Some(dir) = dst.parent() {
+                        tokio::fs::create_dir_all(dir).await?;
+                    }
+                    let tmp = dst.with_extension("part");
+                    tokio::fs::copy(&src, &tmp).await?;
+                    tokio::fs::rename(&tmp, dst).await?;
+                    j.output_path = Some(dst.display().to_string());
+                }
+                (Some(_), _) => {}
+                (None, _) => {
+                    if let (Some(wf), Some(project)) = (j.workflow_id.clone(), j.project_id.clone())
+                    {
+                        let path = self.output_path(&j, out);
+                        let saved = self.download_workflow(&wf, &project, &path, None).await?;
+                        self.ledger
+                            .set_output(&j.id, &saved.display().to_string())?;
+                        j.output_path = Some(saved.display().to_string());
+                    }
+                }
+            }
+        }
+        Ok(JobResult::from_job(&j, true))
     }
 
     async fn run_job(
@@ -1336,16 +1411,10 @@ impl Flow {
                 }
             };
             self.ledger.event(&job.id, "source", Some(&media))?;
-            // The span Flow's edit request carries: the length Flow lists for the clip, else
-            // the local file's own.
-            let listed = self.source_length(project, &wf).await.ok().flatten();
-            let local = match src {
-                Input::File { path, .. } => {
-                    crate::mp4::read_file(path)?.map(|i| split_seconds(i.duration_s))
-                }
-                Input::Media(_) => None,
-            };
-            vars.source_length = listed.or(local);
+            // The span Flow's edit request carries is the length Flow lists for the clip,
+            // which appears once Flow has processed it; an edit of a clip still processing
+            // would not be an edit.
+            vars.source_length = Some(self.wait_processed(project, &wf).await?);
             vars.source_media = Some(media);
             vars.source_workflow = Some(wf);
         }
@@ -1410,7 +1479,7 @@ impl Flow {
             live.tokens = None;
             self.tokens(live).await?;
             // Durable BEFORE the request leaves the process.
-            self.ledger.mark_submitting(&job.id, balance)?;
+            self.ledger.mark_submitting(job, balance)?;
             let sent = self.send(live, &tpl.rpc, &payload, &source_path).await;
             drop(payload);
             let (status, text) = sent.map_err(after_send)?;
@@ -1650,6 +1719,25 @@ impl Flow {
         Ok(wire::video_length(&frame, workflow_id))
     }
 
+    /// Wait (bounded) until Flow lists a clip's length, i.e. has processed it.
+    pub async fn wait_processed(&self, project: &str, workflow_id: &str) -> Result<(u64, u32)> {
+        let deadline = Instant::now() + Duration::from_secs(PROCESSING_TIMEOUT_S);
+        loop {
+            if let Some(l) = self.source_length(project, workflow_id).await? {
+                return Ok(l);
+            }
+            if Instant::now() > deadline {
+                return Err(Error::Timeout {
+                    detail: format!(
+                        "Flow did not finish processing clip {workflow_id} in {PROCESSING_TIMEOUT_S} s; nothing was sent"
+                    ),
+                    charged: Charged::No,
+                });
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+
     /// Look a media id up in a project; the current version of the item.
     pub async fn find_media(&self, project: &str, media_id: &str) -> Result<MediaItem> {
         let items = self.media(project).await?;
@@ -1706,25 +1794,22 @@ impl Flow {
     // ledger state transitions it keeps in order.
     #[allow(clippy::too_many_lines)]
     pub async fn upscale(&self, req: UpscaleRequest) -> Result<JobResult> {
-        // Resolve the clip.
-        let (project, media, workflow, aspect_slot) =
-            if let Some(job) = self.ledger.get(&req.source)? {
-                let project = job
-                    .project_id
-                    .clone()
-                    .ok_or_else(|| Error::NotFound("job has no project".into()))?;
-                let media = job
-                    .media_id
-                    .clone()
-                    .ok_or_else(|| Error::NotFound("job has no media yet".into()))?;
-                let item = self.find_media(&project, &media).await?;
-                (project, media, item.workflow_id, item.aspect)
-            } else {
-                check_uuid(&req.source, "media id or job id")?;
-                let project = self.ensure_project(req.project.as_deref()).await?;
-                let item = self.find_media(&project, &req.source).await?;
-                (project, item.media_id, item.workflow_id, item.aspect)
-            };
+        // Resolve the clip's media id and project without reading Flow yet.
+        let (project, media) = if let Some(job) = self.ledger.get(&req.source)? {
+            let project = job
+                .project_id
+                .clone()
+                .ok_or_else(|| Error::NotFound("job has no project".into()))?;
+            let media = job
+                .media_id
+                .clone()
+                .ok_or_else(|| Error::NotFound("job has no media yet".into()))?;
+            (project, media)
+        } else {
+            check_uuid(&req.source, "media id or job id")?;
+            let project = self.ensure_project(req.project.as_deref()).await?;
+            (project, req.source.to_lowercase())
+        };
         let out = req.out.clone().unwrap_or_else(|| {
             let ext = if req.scale == Scale::Gif {
                 "gif"
@@ -1736,6 +1821,19 @@ impl Flow {
                 .download_dir
                 .join(format!("{media}-{}.{ext}", req.scale.as_str()))
         });
+        let idem = idempotency_key(
+            "upscale",
+            &json!({"media": media, "scale": req.scale.as_str()}),
+        );
+        // A finished export is reused before anything is read from Flow.
+        if req.scale != Scale::Gif
+            && let Some(j) = self.ledger.by_key(&idem)?
+            && j.state == State::Done
+        {
+            return self.reuse_done(j, true, Some(&out)).await;
+        }
+        let item = self.find_media(&project, &media).await?;
+        let (workflow, aspect_slot) = (item.workflow_id, item.aspect);
         if req.scale == Scale::Gif {
             let (frame, _) = self
                 .read(
@@ -1776,13 +1874,37 @@ impl Flow {
                 Error::Unsupported("the clip's aspect is not 9:16 or 16:9 (or not listed)".into())
             })?;
         let derived = format!("{workflow}{suffix}");
-        let quote = if req.scale.is_billed() { 50 } else { 0 };
-        let idem = idempotency_key(
-            "upscale",
-            &json!({"workflow": workflow, "scale": req.scale.as_str()}),
-        );
+        // Price: free scales are 0; a billed scale takes Flow's live catalog price and must
+        // fit the balance.
+        let mut balance_before = None;
+        let quote = if req.scale.is_billed() {
+            let tier = self.tier().await;
+            let price =
+                models::catalog_price(&self.catalog().await?, key, tier)?.ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "Flow's catalog lists no price for {key} on this tier"
+                    ))
+                })?;
+            let balance = self.credits().await?.credits;
+            if balance < price {
+                return Err(Error::InsufficientCredits {
+                    needed: Some(price),
+                    balance: Some(balance),
+                });
+            }
+            balance_before = Some(i64::from(balance));
+            price
+        } else {
+            0
+        };
         let request_json =
             json!({"media": media, "workflow": workflow, "scale": req.scale.as_str()});
+        let slot = crate::slots::acquire(
+            &self.cfg.locks_dir(),
+            self.cfg.spend.concurrency,
+            Duration::from_secs(1800),
+        )
+        .await?;
         let begin = self.ledger.begin(
             &NewJob {
                 key: &idem,
@@ -1795,15 +1917,13 @@ impl Flow {
             self.cfg.spend.max_credits_per_call,
             self.cfg.spend.max_credits_per_day,
         )?;
-        let job = match begin {
-            Begin::AlreadyDone(j)
-                if j.output_path
-                    .as_deref()
-                    .is_some_and(|o| Path::new(o).exists()) =>
-            {
-                return Ok(JobResult::from_job(&j, true));
+        let (job, sent_before) = match begin {
+            Begin::AlreadyDone(j) => {
+                drop(slot);
+                return self.reuse_done(j, true, Some(&out)).await;
             }
-            Begin::AlreadyDone(j) | Begin::AlreadySent(j) | Begin::Submit(j) => j,
+            Begin::AlreadySent(j) => (j, true),
+            Begin::Submit(j) => (j, false),
         };
         // An export Flow already holds (or one rendering) is reused, never resubmitted.
         let (_, text) = self
@@ -1828,13 +1948,23 @@ impl Flow {
                 self.ledger.mark_running(&job.id, &r.workflow_id, &media)?;
                 r
             }
+            None if sent_before && req.scale.is_billed() => {
+                // A billed export that was sent but that Flow does not list: never resend.
+                let e = Error::Indeterminate {
+                    detail: format!(
+                        "the {} export of {media} was sent before and Flow lists no result; check Flow before asking again",
+                        req.scale.as_str()
+                    ),
+                };
+                self.ledger.mark(&job.id, State::Indeterminate, Some(&e))?;
+                return Err(e);
+            }
             None => {
-                let _slot = crate::slots::acquire(
-                    &self.cfg.locks_dir(),
-                    self.cfg.spend.concurrency,
-                    Duration::from_secs(1800),
-                )
-                .await?;
+                let job = if sent_before {
+                    self.ledger.reopen_free(&job)?
+                } else {
+                    job.clone()
+                };
                 let tpl = template::Template {
                     rpc: rpc::EXPORT.into(),
                     action: "VIDEO_GENERATION".into(),
@@ -1846,7 +1976,18 @@ impl Flow {
                 };
                 match self
                     .submit_export(
-                        &job, &tpl, &project, &workflow, &media, aspect, slot6, key, &derived,
+                        &job,
+                        &tpl,
+                        &project,
+                        &ExportTarget {
+                            workflow: &workflow,
+                            media: &media,
+                            aspect,
+                            slot6,
+                            key,
+                            derived: &derived,
+                            balance_before,
+                        },
                     )
                     .await
                 {
@@ -1857,12 +1998,13 @@ impl Flow {
                         } else {
                             State::Indeterminate
                         };
-                        self.ledger.mark(&job.id, st, Some(&e))?;
+                        self.ledger.mark_claimed(&job, st, Some(&e))?;
                         return Err(e);
                     }
                 }
             }
         };
+        drop(slot);
         let done = match self.poll(&record.workflow_id, &project).await {
             Ok(d) => d,
             Err(e) => {
@@ -1881,6 +2023,11 @@ impl Flow {
         let saved = self
             .download_workflow(&done.workflow_id, &project, &out, done.size_bytes)
             .await?;
+        let after = if req.scale.is_billed() {
+            self.credits().await.ok().map(|c| i64::from(c.credits))
+        } else {
+            None
+        };
         if let Some(info) = crate::mp4::read_file(&saved)? {
             let short = info.width.min(info.height);
             let want = match req.scale {
@@ -1898,7 +2045,7 @@ impl Flow {
             }
         }
         self.ledger
-            .mark_done(&job.id, Some(&saved.display().to_string()), None)?;
+            .mark_done(&job.id, Some(&saved.display().to_string()), after)?;
         let j = self
             .ledger
             .get(&job.id)?
@@ -1906,19 +2053,22 @@ impl Flow {
         Ok(JobResult::from_job(&j, false))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn submit_export(
         &self,
         job: &Job,
         tpl: &template::Template,
         project: &str,
-        workflow: &str,
-        media: &str,
-        aspect: i64,
-        slot6: i64,
-        key: &str,
-        derived: &str,
+        t: &ExportTarget<'_>,
     ) -> Result<Record> {
+        let ExportTarget {
+            workflow,
+            media,
+            aspect,
+            slot6,
+            key,
+            derived,
+            balance_before,
+        } = *t;
         let mut guard = self.live().await?;
         let live = guard
             .as_mut()
@@ -1939,7 +2089,7 @@ impl Flow {
         );
         live.tokens = None;
         self.tokens(live).await?;
-        self.ledger.mark_submitting(&job.id, None)?;
+        self.ledger.mark_submitting(job, balance_before)?;
         let (status, text) = self
             .send(
                 live,
@@ -2154,8 +2304,22 @@ impl Flow {
     }
 }
 
+/// What one export submit targets.
+#[derive(Debug, Clone, Copy)]
+struct ExportTarget<'a> {
+    workflow: &'a str,
+    media: &'a str,
+    aspect: i64,
+    slot6: i64,
+    key: &'a str,
+    derived: &'a str,
+    balance_before: Option<i64>,
+}
+
 /// Everything `prepare` resolved.
 struct Prepared {
+    /// Whether the price came from Flow's live catalog (a generation needs it).
+    catalog_read: bool,
     model: Model,
     resolution: Resolution,
     aspect: Aspect,
@@ -2190,17 +2354,6 @@ fn after_send(e: Error) -> Error {
             detail: crate::redact::redact(&other.to_string()),
         },
     }
-}
-
-/// Seconds as Flow's `[seconds, nanos]` pair, rounded to the millisecond (6.1 s -> (6, 100000000)).
-fn split_seconds(secs: f64) -> (u64, u32) {
-    // Clip lengths are seconds to minutes: the cast is exact after the clamp and round.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let ms = (secs.clamp(0.0, 86_400.0) * 1000.0).round() as u64;
-    (
-        ms / 1000,
-        u32::try_from((ms % 1000) * 1_000_000).unwrap_or(0),
-    )
 }
 
 /// A clip length in whole seconds, 1-60 (what the edit key and quote are priced on).
@@ -2414,13 +2567,6 @@ mod tests {
             charged: Charged::Maybe,
         });
         assert_eq!(timeout.next_action(), crate::error::NextAction::Reconcile);
-    }
-
-    #[test]
-    fn seconds_split_like_flow() {
-        assert_eq!(split_seconds(6.1), (6, 100_000_000));
-        assert_eq!(split_seconds(6.099_999), (6, 100_000_000));
-        assert_eq!(split_seconds(10.0), (10, 0));
     }
 
     #[test]

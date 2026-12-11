@@ -271,13 +271,24 @@ pub fn carries_token(body: &str) -> bool {
 /// the record of `workflow_id`).
 #[must_use]
 pub fn video_length(frame: &Value, workflow_id: &str) -> Option<(u64, u32)> {
+    // `[width, height, [seconds]]` or `[width, height, [seconds, nanos]]` (JSPB drops a zero
+    // nanos); anything else is searched deeper, never given up on early.
+    fn length(l: &Value) -> Option<(u64, u32)> {
+        let l = l.as_array()?;
+        match l.as_slice() {
+            [s] => Some((s.as_u64()?, 0)),
+            [s, n] => Some((s.as_u64()?, u32::try_from(n.as_u64()?).ok()?)),
+            _ => None,
+        }
+    }
     fn span(v: &Value) -> Option<(u64, u32)> {
         let a = v.as_array()?;
-        if a.len() >= 3 && a[0].is_u64() && a[1].is_u64() {
-            let l = a[2].as_array()?;
-            if l.len() == 2 {
-                return Some((l[0].as_u64()?, u32::try_from(l[1].as_u64()?).ok()?));
-            }
+        if a.len() >= 3
+            && a[0].is_u64()
+            && a[1].is_u64()
+            && let Some(found) = length(&a[2])
+        {
+            return Some(found);
         }
         a.iter().find_map(span)
     }
@@ -832,5 +843,11 @@ mod tests {
         assert_eq!(video_length(&frame, "other"), None);
         let processing = json!([null, [], [[wf, "P", "M", null, null, [[1, 2]]]]]);
         assert_eq!(video_length(&processing, wf), None);
+        // A whole-second clip: JSPB drops the zero nanos.
+        let whole = json!([[wf, "P", "M", null, [null, [1280, 2274, [10]]]]]);
+        assert_eq!(video_length(&whole, wf), Some((10, 0)));
+        // A size-like triple without a length does not stop the search.
+        let decoy = json!([[wf, "P", "M", [1, 2, null, 4], [null, [1280, 2274, [6, 5]]]]]);
+        assert_eq!(video_length(&decoy, wf), Some((6, 5)));
     }
 }

@@ -141,20 +141,7 @@ impl Flow {
         let up = self.upload_video(&spec.clip, project).await?;
         // Flow lists a clip's size and length once it has processed it; a clip still
         // processing is not attached as the edit source.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
-        while self
-            .source_length(project, &up.workflow_id)
-            .await?
-            .is_none()
-        {
-            if tokio::time::Instant::now() > deadline {
-                return Err(Error::Timeout {
-                    detail: "Flow did not finish processing the uploaded clip".into(),
-                    charged: crate::error::Charged::No,
-                });
-            }
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        }
+        self.wait_processed(project, &up.workflow_id).await?;
         let page = {
             let guard = self.live().await?;
             let live = guard
