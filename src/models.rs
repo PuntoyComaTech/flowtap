@@ -155,7 +155,8 @@ pub enum Scale {
     /// 270p animated GIF (`QZasKb`): free, token-free read.
     #[serde(rename = "gif")]
     Gif,
-    /// 4K (`veo_3_1_upsampler_4k`): billed (about 50 credits), Ultra only, unmeasured.
+    /// 4K (`veo_3_1_upsampler_4k`): billed, priced from the live catalog (50 credits on
+    /// tier 3 and not offered on tier 2 on 2026-12-11); request shape unmeasured.
     #[serde(rename = "4k")]
     P4k,
 }

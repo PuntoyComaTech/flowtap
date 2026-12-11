@@ -1,10 +1,16 @@
-//! `flowtap capture`: learn a submit shape from the owner's own request in Flow's UI.
+//! `flowtap capture`: learn a submit shape from a request made in Flow's own UI.
 //!
-//! A visible window opens on the project. The owner prepares the request in Flow as usual
-//! (upload the clip, attach references, write a prompt, pick the model and resolution) and
-//! clicks Generate. flowtap pauses that request, turns it into a template (values replaced by
-//! placeholders, the token dropped) and, by default, cancels it so nothing is spent. Later
-//! requests of the same kind are then built from the template and sent directly.
+//! * Manual: a visible window opens on the project; the owner prepares the request in Flow
+//!   (clip, references, prompt, model, resolution) and clicks Generate.
+//! * Automatic (`--auto`, Omni edits): flowtap uploads the clip and references, waits until
+//!   Flow has processed the clip, prepares the edit in the prompt bar headless and clicks
+//!   Generate itself.
+//!
+//! Either way flowtap pauses Flow's batchexecute requests, picks the submit with
+//! [`crate::ui::classify`] (failing closed on anything it cannot read), turns it into a
+//! template (values replaced by placeholders, the token dropped) and cancels it so nothing
+//! is spent (`--let-through`, manual only, lets the owner's click render). Later requests of
+//! the same kind are then built from the template and sent through the ledger.
 
 use std::path::PathBuf;
 use std::time::Duration;

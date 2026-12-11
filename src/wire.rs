@@ -267,7 +267,9 @@ pub fn looks_like_token(s: &str) -> bool {
 pub fn has_token_pair(v: &Value) -> bool {
     match v {
         Value::Array(a) => {
-            (a.len() == 2 && a[1] == Value::from(1) && a[0].as_str().is_some_and(looks_like_token))
+            (a.len() == 2
+                && a[1].as_i64() == Some(1)
+                && a[0].as_str().is_some_and(looks_like_token))
                 || a.iter().any(has_token_pair)
         }
         Value::Object(o) => o.values().any(has_token_pair),
@@ -283,11 +285,11 @@ pub fn has_token_pair(v: &Value) -> bool {
 /// Never: the pattern is a constant that compiles.
 #[must_use]
 pub fn carries_token(body: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let calls = decode_body(body);
     if !calls.is_empty() {
         return calls.iter().any(|(_, p)| has_token_pair(p));
     }
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re =
         RE.get_or_init(|| regex::Regex::new(r"0cAF[A-Za-z0-9_-]{100,}").expect("static regex"));
     re.is_match(body) || url::form_urlencoded::parse(body.as_bytes()).any(|(_, v)| re.is_match(&v))

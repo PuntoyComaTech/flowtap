@@ -118,7 +118,7 @@ flowtap image -p "a folded charcoal microfiber cloth on white marble" --aspect 1
 flowtap image -p "the cloth from the reference on a glass shower shelf" --ref cloth.jpg \
   --aspect 9:16 --count 2 --size 4k --thinking medium --out out/cloth.jpg   # out/cloth-1.jpg, -2.jpg
 
-flowtap upscale <JOB_OR_MEDIA_ID> --scale 1080p                 # free; also 720p, gif; 4k is billed
+flowtap upscale <JOB_OR_MEDIA_ID> --scale 1080p                 # free; also 720p, gif; 4k is billed (catalog price, tier 3)
 flowtap download <JOB_OR_MEDIA_ID> --out clip.mp4
 
 flowtap job list
@@ -212,6 +212,9 @@ Data lives in `~/.local/share/flowtap/`: `profile/` (the browser profile), `ledg
 - Ledger first: the job row is `submitting` and durable before the request leaves. The same
   request (or the same `idempotency_key`) is never submitted twice: a finished one returns
   its result, one in flight is polled, one whose reply was lost is looked for in the project.
+  Recording a job is one SQLite `BEGIN IMMEDIATE` transaction across processes; each new job
+  carries a claim and only its holder can mark it submitting, and the day cap also counts
+  jobs other callers are about to send.
 - One generation at a time across every flowtap process by default (file locks).
 - A refusal as "unusual activity" is unbilled: flowtap retries once from a fresh browser.
   Anything ambiguous after the send is `indeterminate` and is never resent.

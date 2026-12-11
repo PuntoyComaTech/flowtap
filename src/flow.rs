@@ -729,7 +729,7 @@ impl Flow {
             .filter(|t| (1..=3).contains(t))
     }
 
-    /// Flow's model catalog with prices (free; cached for 10 minutes).
+    /// Flow's model catalog with prices (free; kept in memory for 10 minutes per `Flow`).
     pub async fn catalog(&self) -> Result<Vec<models::Family>> {
         {
             let c = self.catalog.lock().await;
@@ -1855,8 +1855,8 @@ impl Flow {
         {
             return self.reuse_done(j, true, Some(&out)).await;
         }
-        let item = self.find_media(&project, &media).await?;
-        let (workflow, aspect_slot) = (item.workflow_id, item.aspect);
+        let listed = self.find_media(&project, &media).await?;
+        let (workflow, aspect_slot) = (listed.workflow_id, listed.aspect);
         if req.scale == Scale::Gif {
             let (frame, _) = self
                 .read(

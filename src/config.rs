@@ -123,7 +123,9 @@ pub struct FlowConfig {
     pub default_project: Option<String>,
     /// Title of the project flowtap creates when none is configured.
     pub project_title: String,
-    /// The account's Flow tier for price lookups (1, 2, 3); unset = the highest price.
+    /// The account's Flow tier for price lookups (1, 2, 3); unset = inferred from the third
+    /// plan code of the balance read (`nzlxg`), and a price lookup that still has no tier
+    /// takes the highest listed price (images then require 0 on every tier).
     pub tier: Option<u8>,
 }
 
