@@ -40,12 +40,15 @@ impl Drop for CallGuard {
 }
 
 fn ok<T: Serialize>(v: &T) -> Result<CallToolResult, ErrorData> {
-    let text = serde_json::to_string_pretty(&json!({ "ok": true, "result": v })).unwrap_or_default();
+    let text =
+        serde_json::to_string_pretty(&json!({ "ok": true, "result": v })).unwrap_or_default();
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
 }
 
 fn fail(e: &flowtap::Error) -> Result<CallToolResult, ErrorData> {
-    Ok(CallToolResult::error(vec![ContentBlock::text(e.to_json().to_string())]))
+    Ok(CallToolResult::error(vec![ContentBlock::text(
+        e.to_json().to_string(),
+    )]))
 }
 
 fn done<T: Serialize>(r: flowtap::Result<T>) -> Result<CallToolResult, ErrorData> {
@@ -173,7 +176,11 @@ fn to_request(mode: Mode, a: GenArg) -> flowtap::Result<GenRequest> {
         references: a.references.unwrap_or_default(),
         duration_s: a.duration_s,
         aspect: a.aspect.as_deref().map(str::parse::<Aspect>).transpose()?,
-        resolution: a.resolution.as_deref().map(str::parse::<Resolution>).transpose()?,
+        resolution: a
+            .resolution
+            .as_deref()
+            .map(str::parse::<Resolution>)
+            .transpose()?,
         project: a.project,
         download: a.download.unwrap_or(true),
         out: a.out.map(Into::into),
@@ -187,13 +194,17 @@ impl Server {
     async fn enter(&self) -> CallGuard {
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         *self.last_used.lock().await = Instant::now();
-        CallGuard { in_flight: Arc::clone(&self.in_flight) }
+        CallGuard {
+            in_flight: Arc::clone(&self.in_flight),
+        }
     }
 
     async fn generate(&self, mode: Mode, a: GenArg) -> Result<CallToolResult, ErrorData> {
         let _g = self.enter().await;
         if self.no_spend {
-            return fail(&flowtap::Error::SpendCap("this MCP server runs with --no-spend".into()));
+            return fail(&flowtap::Error::SpendCap(
+                "this MCP server runs with --no-spend".into(),
+            ));
         }
         match to_request(mode, a) {
             Ok(req) => done(self.flow.generate(req).await),
@@ -204,20 +215,40 @@ impl Server {
 
 #[tool_router(router = tool_router)]
 impl Server {
-    #[tool(description = "Is flowtap's browser profile signed in to Google Flow? Returns balance and whether upload terms are accepted. Free.")]
-    async fn session_status(&self, Parameters(_): Parameters<Empty>) -> Result<CallToolResult, ErrorData> {
+    #[tool(
+        description = "Is flowtap's browser profile signed in to Google Flow? Returns balance and whether upload terms are accepted. Free."
+    )]
+    async fn session_status(
+        &self,
+        Parameters(_): Parameters<Empty>,
+    ) -> Result<CallToolResult, ErrorData> {
         let _g = self.enter().await;
         done(self.flow.session_status().await)
     }
 
-    #[tool(description = "Make sure a Flow session works by importing it from the configured browsers (T3 Code, Brave). Never opens a sign-in window; if it fails, the owner runs `flowtap session login`.")]
-    async fn session_ensure(&self, Parameters(_): Parameters<Empty>) -> Result<CallToolResult, ErrorData> {
+    #[tool(
+        description = "Make sure a Flow session works by importing it from the configured browsers (T3 Code, Brave). Never opens a sign-in window; if it fails, the owner runs `flowtap session login`."
+    )]
+    async fn session_ensure(
+        &self,
+        Parameters(_): Parameters<Empty>,
+    ) -> Result<CallToolResult, ErrorData> {
         let _g = self.enter().await;
-        done(self.flow.session_ensure(false).await.map(|(s, a)| json!({ "status": s, "attempts": a })))
+        done(
+            self.flow
+                .session_ensure(false)
+                .await
+                .map(|(s, a)| json!({ "status": s, "attempts": a })),
+        )
     }
 
-    #[tool(description = "Import the Google session from one browser: \"t3code\" or \"brave\". Verified against Flow; rolled back if rejected.")]
-    async fn session_import(&self, Parameters(a): Parameters<ImportArg>) -> Result<CallToolResult, ErrorData> {
+    #[tool(
+        description = "Import the Google session from one browser: \"t3code\" or \"brave\". Verified against Flow; rolled back if rejected."
+    )]
+    async fn session_import(
+        &self,
+        Parameters(a): Parameters<ImportArg>,
+    ) -> Result<CallToolResult, ErrorData> {
         let _g = self.enter().await;
         match a.source.parse::<SessionSource>() {
             Ok(s) => done(self.flow.session_import(s).await),
@@ -232,18 +263,34 @@ impl Server {
     }
 
     #[tool(description = "Flow's model catalog: model keys and credit price per tier. Free.")]
-    async fn models(&self, Parameters(a): Parameters<FilterArg>) -> Result<CallToolResult, ErrorData> {
+    async fn models(
+        &self,
+        Parameters(a): Parameters<FilterArg>,
+    ) -> Result<CallToolResult, ErrorData> {
         let _g = self.enter().await;
         done(self.flow.catalog().await.map(|fams| {
             fams.iter()
-                .flat_map(|f| f.usages.iter().map(move |(k, t)| json!({ "family": f.display_name, "key": k, "tiers": t })))
-                .filter(|r| a.filter.as_deref().is_none_or(|f| r["key"].as_str().unwrap_or_default().contains(f)))
+                .flat_map(|f| {
+                    f.usages.iter().map(
+                        move |(k, t)| json!({ "family": f.display_name, "key": k, "tiers": t }),
+                    )
+                })
+                .filter(|r| {
+                    a.filter
+                        .as_deref()
+                        .is_none_or(|f| r["key"].as_str().unwrap_or_default().contains(f))
+                })
                 .collect::<Vec<_>>()
         }))
     }
 
-    #[tool(description = "Price, request shape and spend caps of a generation, without spending anything. mode: edit, t2v, i2v, r2v.")]
-    async fn quote(&self, Parameters(a): Parameters<QuoteArg>) -> Result<CallToolResult, ErrorData> {
+    #[tool(
+        description = "Price, request shape and spend caps of a generation, without spending anything. mode: edit, t2v, i2v, r2v."
+    )]
+    async fn quote(
+        &self,
+        Parameters(a): Parameters<QuoteArg>,
+    ) -> Result<CallToolResult, ErrorData> {
         let _g = self.enter().await;
         let mode = match a.mode.as_str() {
             "edit" => Mode::Edit,
@@ -259,19 +306,30 @@ impl Server {
     }
 
     #[tool(description = "List the account's Flow projects. Free.")]
-    async fn projects_list(&self, Parameters(_): Parameters<Empty>) -> Result<CallToolResult, ErrorData> {
+    async fn projects_list(
+        &self,
+        Parameters(_): Parameters<Empty>,
+    ) -> Result<CallToolResult, ErrorData> {
         let _g = self.enter().await;
         done(self.flow.projects().await)
     }
 
     #[tool(description = "Create a Flow project. Free.")]
-    async fn project_create(&self, Parameters(a): Parameters<TitleArg>) -> Result<CallToolResult, ErrorData> {
+    async fn project_create(
+        &self,
+        Parameters(a): Parameters<TitleArg>,
+    ) -> Result<CallToolResult, ErrorData> {
         let _g = self.enter().await;
         done(self.flow.create_project(&a.title).await)
     }
 
-    #[tool(description = "List the media (clips, images) in a Flow project with media ids, workflow ids, model keys and aspect. Free.")]
-    async fn media_list(&self, Parameters(a): Parameters<ProjectArg>) -> Result<CallToolResult, ErrorData> {
+    #[tool(
+        description = "List the media (clips, images) in a Flow project with media ids, workflow ids, model keys and aspect. Free."
+    )]
+    async fn media_list(
+        &self,
+        Parameters(a): Parameters<ProjectArg>,
+    ) -> Result<CallToolResult, ErrorData> {
         let _g = self.enter().await;
         let r = async {
             let p = self.flow.ensure_project(a.project.as_deref()).await?;
@@ -280,15 +338,27 @@ impl Server {
         done(r.await)
     }
 
-    #[tool(description = "Upload a local image or video into a Flow project (free; needs the owner's one-time upload-terms acceptance). Cached per file.")]
-    async fn upload(&self, Parameters(a): Parameters<UploadArg>) -> Result<CallToolResult, ErrorData> {
+    #[tool(
+        description = "Upload a local image or video into a Flow project (free; needs the owner's one-time upload-terms acceptance). Cached per file."
+    )]
+    async fn upload(
+        &self,
+        Parameters(a): Parameters<UploadArg>,
+    ) -> Result<CallToolResult, ErrorData> {
         let _g = self.enter().await;
         let r = async {
             let p = self.flow.ensure_project(a.project.as_deref()).await?;
             let path = Path::new(&a.path);
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
             if ["mp4", "m4v", "mov", "3gp", "avi"].contains(&ext.as_str()) {
-                Ok(serde_json::to_value(self.flow.upload_video(path, &p).await?).unwrap_or_default())
+                Ok(
+                    serde_json::to_value(self.flow.upload_video(path, &p).await?)
+                        .unwrap_or_default(),
+                )
             } else {
                 Ok(json!({ "media_id": self.flow.upload_image(path, &p).await?, "project": p }))
             }
@@ -296,12 +366,16 @@ impl Server {
         done(r.await)
     }
 
-    #[tool(description = "SPENDS CREDITS. Edit a clip with Omni 1.2 Flash: keep the exact motion, change the person and/or background per the prompt, with up to 5 reference images. Defaults 9:16, 360p, source length. Uploads, submits once (ledgered, capped), polls, downloads the mp4.")]
+    #[tool(
+        description = "SPENDS CREDITS. Edit a clip with Omni 1.2 Flash: keep the exact motion, change the person and/or background per the prompt, with up to 5 reference images. Defaults 9:16, 360p, source length. Uploads, submits once (ledgered, capped), polls, downloads the mp4."
+    )]
     async fn edit(&self, Parameters(a): Parameters<GenArg>) -> Result<CallToolResult, ErrorData> {
         self.generate(Mode::Edit, a).await
     }
 
-    #[tool(description = "SPENDS CREDITS. Text to video (Omni 1.2 Flash 3-15 s, or Veo 3.1 Lite). Ledgered and capped.")]
+    #[tool(
+        description = "SPENDS CREDITS. Text to video (Omni 1.2 Flash 3-15 s, or Veo 3.1 Lite). Ledgered and capped."
+    )]
     async fn t2v(&self, Parameters(a): Parameters<GenArg>) -> Result<CallToolResult, ErrorData> {
         self.generate(Mode::T2v, a).await
     }
@@ -311,44 +385,87 @@ impl Server {
         self.generate(Mode::I2v, a).await
     }
 
-    #[tool(description = "SPENDS CREDITS. Reference images to video (Omni up to 7 images, Veo Lite 3). Ledgered and capped.")]
+    #[tool(
+        description = "SPENDS CREDITS. Reference images to video (Omni up to 7 images, Veo Lite 3). Ledgered and capped."
+    )]
     async fn r2v(&self, Parameters(a): Parameters<GenArg>) -> Result<CallToolResult, ErrorData> {
         self.generate(Mode::R2v, a).await
     }
 
-    #[tool(description = "Upscale/export a clip (a job id or media id) and download it: 1080p (default, free), 720p (free), gif (free), 4k (billed; refused with --no-spend).")]
-    async fn upscale(&self, Parameters(a): Parameters<UpscaleArg>) -> Result<CallToolResult, ErrorData> {
+    #[tool(
+        description = "Upscale/export a clip (a job id or media id) and download it: 1080p (default, free), 720p (free), gif (free), 4k (billed; refused with --no-spend)."
+    )]
+    async fn upscale(
+        &self,
+        Parameters(a): Parameters<UpscaleArg>,
+    ) -> Result<CallToolResult, ErrorData> {
         let _g = self.enter().await;
         let scale = match a.scale.as_deref().unwrap_or("1080p").parse::<Scale>() {
             Ok(s) => s,
             Err(e) => return fail(&e),
         };
         if self.no_spend && scale.is_billed() {
-            return fail(&flowtap::Error::SpendCap("4K export is billed; this MCP server runs with --no-spend".into()));
+            return fail(&flowtap::Error::SpendCap(
+                "4K export is billed; this MCP server runs with --no-spend".into(),
+            ));
         }
-        done(self.flow.upscale(UpscaleRequest { source: a.source, scale, project: a.project, out: a.out.map(Into::into) }).await)
+        done(
+            self.flow
+                .upscale(UpscaleRequest {
+                    source: a.source,
+                    scale,
+                    project: a.project,
+                    out: a.out.map(Into::into),
+                })
+                .await,
+        )
     }
 
     #[tool(description = "Download a clip (a job id or media id) as mp4. Free.")]
-    async fn download(&self, Parameters(a): Parameters<DownloadArg>) -> Result<CallToolResult, ErrorData> {
+    async fn download(
+        &self,
+        Parameters(a): Parameters<DownloadArg>,
+    ) -> Result<CallToolResult, ErrorData> {
         let _g = self.enter().await;
-        done(self.flow.download(&a.source, a.project.as_deref(), a.out.as_deref().map(Path::new)).await.map(|p| json!({ "path": p })))
+        done(
+            self.flow
+                .download(
+                    &a.source,
+                    a.project.as_deref(),
+                    a.out.as_deref().map(Path::new),
+                )
+                .await
+                .map(|p| json!({ "path": p })),
+        )
     }
 
-    #[tool(description = "One job from the local ledger: state, credits quoted and charged, workflow/media ids, output path.")]
-    async fn job_status(&self, Parameters(a): Parameters<JobArg>) -> Result<CallToolResult, ErrorData> {
+    #[tool(
+        description = "One job from the local ledger: state, credits quoted and charged, workflow/media ids, output path."
+    )]
+    async fn job_status(
+        &self,
+        Parameters(a): Parameters<JobArg>,
+    ) -> Result<CallToolResult, ErrorData> {
         let _g = self.enter().await;
         done(self.flow.job(&a.id))
     }
 
     #[tool(description = "Recent jobs from the local ledger.")]
-    async fn job_list(&self, Parameters(a): Parameters<ListArg>) -> Result<CallToolResult, ErrorData> {
+    async fn job_list(
+        &self,
+        Parameters(a): Parameters<ListArg>,
+    ) -> Result<CallToolResult, ErrorData> {
         let _g = self.enter().await;
         done(self.flow.jobs(a.limit.unwrap_or(20)))
     }
 
-    #[tool(description = "Continue jobs left running (poll and download). Never resends a request.")]
-    async fn job_resume(&self, Parameters(a): Parameters<ResumeArg>) -> Result<CallToolResult, ErrorData> {
+    #[tool(
+        description = "Continue jobs left running (poll and download). Never resends a request."
+    )]
+    async fn job_resume(
+        &self,
+        Parameters(a): Parameters<ResumeArg>,
+    ) -> Result<CallToolResult, ErrorData> {
         let _g = self.enter().await;
         match a.id {
             Some(id) => done(self.flow.resume_job(&id, true, None).await),
@@ -367,7 +484,10 @@ impl Server {
     }
 
     #[tool(description = "Spend summary: credits spent or pending today, caps, recent jobs.")]
-    async fn ledger(&self, Parameters(a): Parameters<ListArg>) -> Result<CallToolResult, ErrorData> {
+    async fn ledger(
+        &self,
+        Parameters(a): Parameters<ListArg>,
+    ) -> Result<CallToolResult, ErrorData> {
         let _g = self.enter().await;
         let cfg = self.flow.config();
         let r = (|| -> flowtap::Result<serde_json::Value> {
@@ -386,7 +506,11 @@ impl Server {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
-        let mode = if self.no_spend { "no-spend mode: generation tools are not registered" } else { "generation tools spend Flow credits" };
+        let mode = if self.no_spend {
+            "no-spend mode: generation tools are not registered"
+        } else {
+            "generation tools spend Flow credits"
+        };
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("flowtap", env!("CARGO_PKG_VERSION")))
             .with_instructions(format!(
@@ -415,7 +539,11 @@ pub async fn serve(config: Option<&Path>, no_spend: bool) -> flowtap::Result<()>
         tool_router: router,
     };
     // Close the browser when idle; it restarts on the next call.
-    let (f2, inflight, last) = (Arc::clone(&flow), Arc::clone(&server.in_flight), Arc::clone(&server.last_used));
+    let (f2, inflight, last) = (
+        Arc::clone(&flow),
+        Arc::clone(&server.in_flight),
+        Arc::clone(&server.last_used),
+    );
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;

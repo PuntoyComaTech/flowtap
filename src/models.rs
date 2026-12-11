@@ -25,10 +25,18 @@ pub enum Model {
 impl std::str::FromStr for Model {
     type Err = Error;
     fn from_str(s: &str) -> Result<Self> {
-        match s.trim().to_ascii_lowercase().replace(['_', ' '], "-").as_str() {
-            "omni" | "omni-1.2" | "omni-1-2" | "omni-1.2-flash" | "omni-1-2-flash" | "omni-flash" | "flash" | "macaron-cookie" => Ok(Model::Omni12Flash),
+        match s
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['_', ' '], "-")
+            .as_str()
+        {
+            "omni" | "omni-1.2" | "omni-1-2" | "omni-1.2-flash" | "omni-1-2-flash"
+            | "omni-flash" | "flash" | "macaron-cookie" => Ok(Model::Omni12Flash),
             "veo" | "veo-lite" | "veo-3.1-lite" | "veo-3-1-lite" | "lite" => Ok(Model::Veo31Lite),
-            other => Err(Error::InvalidInput(format!("unknown model {other:?} (omni-1.2-flash, veo-3.1-lite)"))),
+            other => Err(Error::InvalidInput(format!(
+                "unknown model {other:?} (omni-1.2-flash, veo-3.1-lite)"
+            ))),
         }
     }
 }
@@ -92,7 +100,9 @@ impl std::str::FromStr for Aspect {
         match s.trim() {
             "9:16" | "portrait" | "vertical" => Ok(Aspect::Portrait),
             "16:9" | "landscape" | "horizontal" => Ok(Aspect::Landscape),
-            other => Err(Error::InvalidInput(format!("aspect {other:?}: Flow offers 9:16 and 16:9"))),
+            other => Err(Error::InvalidInput(format!(
+                "aspect {other:?}: Flow offers 9:16 and 16:9"
+            ))),
         }
     }
 }
@@ -121,7 +131,9 @@ impl std::str::FromStr for Resolution {
         match s.trim().to_ascii_lowercase().as_str() {
             "360p" | "360" => Ok(Resolution::P360),
             "720p" | "720" => Ok(Resolution::P720),
-            other => Err(Error::InvalidInput(format!("resolution {other:?}: 360p or 720p"))),
+            other => Err(Error::InvalidInput(format!(
+                "resolution {other:?}: 360p or 720p"
+            ))),
         }
     }
 }
@@ -151,7 +163,9 @@ impl std::str::FromStr for Scale {
             "720p" | "720" => Ok(Scale::P720),
             "gif" | "270p" => Ok(Scale::Gif),
             "4k" | "2160p" => Ok(Scale::P4k),
-            other => Err(Error::InvalidInput(format!("scale {other:?}: 1080p, 720p, gif, 4k"))),
+            other => Err(Error::InvalidInput(format!(
+                "scale {other:?}: 1080p, 720p, gif, 4k"
+            ))),
         }
     }
 }
@@ -202,25 +216,38 @@ pub fn durations(model: Model) -> std::ops::RangeInclusive<u32> {
 }
 
 /// The wire key for a generation.
-pub fn wire_key(model: Model, mode: Mode, duration_s: Option<u32>, res: Resolution) -> Result<String> {
+pub fn wire_key(
+    model: Model,
+    mode: Mode,
+    duration_s: Option<u32>,
+    res: Resolution,
+) -> Result<String> {
     let suffix = if res == Resolution::P360 { "_360p" } else { "" };
     match model {
         Model::Omni12Flash => {
             if mode == Mode::Edit {
                 return Ok(format!("macaron_cookie_edit{suffix}"));
             }
-            let d = duration_s.ok_or_else(|| Error::InvalidInput("Omni 1.2 Flash needs a duration (3-15 s)".into()))?;
+            let d = duration_s.ok_or_else(|| {
+                Error::InvalidInput("Omni 1.2 Flash needs a duration (3-15 s)".into())
+            })?;
             if !durations(model).contains(&d) {
-                return Err(Error::InvalidInput(format!("Omni 1.2 Flash takes 3-15 s, not {d}")));
+                return Err(Error::InvalidInput(format!(
+                    "Omni 1.2 Flash takes 3-15 s, not {d}"
+                )));
             }
             Ok(format!("macaron_cookie_{}_{d}s{suffix}", mode.as_str()))
         }
         Model::Veo31Lite => {
             if mode == Mode::Edit {
-                return Err(Error::Unsupported("Veo 3.1 Lite has no video edit; use omni-1.2-flash".into()));
+                return Err(Error::Unsupported(
+                    "Veo 3.1 Lite has no video edit; use omni-1.2-flash".into(),
+                ));
             }
             if res == Resolution::P360 {
-                return Err(Error::InvalidInput("Veo 3.1 Lite renders 720p; pass --resolution 720p".into()));
+                return Err(Error::InvalidInput(
+                    "Veo 3.1 Lite renders 720p; pass --resolution 720p".into(),
+                ));
             }
             Ok(format!("veo_3_1_{}_lite", mode.as_str()))
         }
@@ -264,7 +291,12 @@ pub fn parse_catalog(payload: &Value) -> Vec<Family> {
         n.len() >= 4
             && n[0].is_string()
             && n[3].is_string()
-            && n[1].as_array().and_then(|u| u.first()).and_then(Value::as_array).and_then(|f| f.first()).is_some_and(Value::is_string)
+            && n[1]
+                .as_array()
+                .and_then(|u| u.first())
+                .and_then(Value::as_array)
+                .and_then(|f| f.first())
+                .is_some_and(Value::is_string)
     }
     fn tier(slot: &Value) -> Option<TierPrice> {
         let pair = slot.as_array()?;
@@ -279,10 +311,16 @@ pub fn parse_catalog(payload: &Value) -> Vec<Family> {
             && first[0].is_null()
             && let Some(c) = first[1].as_u64()
         {
-            return Some(TierPrice { tier, credits: Some(c as u32) });
+            return Some(TierPrice {
+                tier,
+                credits: Some(c as u32),
+            });
         }
         if body.len() == 2 && body[0].is_null() && body[1].as_array().is_some_and(Vec::is_empty) {
-            return Some(TierPrice { tier, credits: None });
+            return Some(TierPrice {
+                tier,
+                credits: None,
+            });
         }
         None
     }
@@ -296,7 +334,11 @@ pub fn parse_catalog(payload: &Value) -> Vec<Family> {
                         .filter_map(|u| {
                             let u = u.as_array()?;
                             let key = u.first()?.as_str()?.to_string();
-                            let tiers = u.get(4).and_then(Value::as_array).map(|t| t.iter().filter_map(tier).collect()).unwrap_or_default();
+                            let tiers = u
+                                .get(4)
+                                .and_then(Value::as_array)
+                                .map(|t| t.iter().filter_map(tier).collect())
+                                .unwrap_or_default();
                             Some((key, tiers))
                         })
                         .collect()
@@ -331,8 +373,12 @@ pub fn catalog_price(families: &[Family], key: &str, tier: Option<u8>) -> Result
         .ok_or_else(|| Error::Unsupported(format!("Flow's model catalog has no key {key:?}")))?;
     match tier {
         Some(t) => match tiers.iter().find(|p| p.tier == i64::from(t)) {
-            Some(TierPrice { credits: Some(c), .. }) => Ok(Some(*c)),
-            Some(TierPrice { credits: None, .. }) => Err(Error::Unsupported(format!("{key} is not offered on tier {t}"))),
+            Some(TierPrice {
+                credits: Some(c), ..
+            }) => Ok(Some(*c)),
+            Some(TierPrice { credits: None, .. }) => Err(Error::Unsupported(format!(
+                "{key} is not offered on tier {t}"
+            ))),
             None => Ok(None),
         },
         None => Ok(tiers.iter().filter_map(|p| p.credits).max()),
@@ -346,11 +392,26 @@ mod tests {
 
     #[test]
     fn keys() {
-        assert_eq!(wire_key(Model::Omni12Flash, Mode::T2v, Some(4), Resolution::P360).unwrap(), "macaron_cookie_t2v_4s_360p");
-        assert_eq!(wire_key(Model::Omni12Flash, Mode::T2v, Some(8), Resolution::P720).unwrap(), "macaron_cookie_t2v_8s");
-        assert_eq!(wire_key(Model::Omni12Flash, Mode::Edit, None, Resolution::P360).unwrap(), "macaron_cookie_edit_360p");
-        assert_eq!(wire_key(Model::Omni12Flash, Mode::Edit, None, Resolution::P720).unwrap(), "macaron_cookie_edit");
-        assert_eq!(wire_key(Model::Veo31Lite, Mode::I2v, None, Resolution::P720).unwrap(), "veo_3_1_i2v_lite");
+        assert_eq!(
+            wire_key(Model::Omni12Flash, Mode::T2v, Some(4), Resolution::P360).unwrap(),
+            "macaron_cookie_t2v_4s_360p"
+        );
+        assert_eq!(
+            wire_key(Model::Omni12Flash, Mode::T2v, Some(8), Resolution::P720).unwrap(),
+            "macaron_cookie_t2v_8s"
+        );
+        assert_eq!(
+            wire_key(Model::Omni12Flash, Mode::Edit, None, Resolution::P360).unwrap(),
+            "macaron_cookie_edit_360p"
+        );
+        assert_eq!(
+            wire_key(Model::Omni12Flash, Mode::Edit, None, Resolution::P720).unwrap(),
+            "macaron_cookie_edit"
+        );
+        assert_eq!(
+            wire_key(Model::Veo31Lite, Mode::I2v, None, Resolution::P720).unwrap(),
+            "veo_3_1_i2v_lite"
+        );
         assert!(wire_key(Model::Omni12Flash, Mode::T2v, Some(16), Resolution::P360).is_err());
         assert!(wire_key(Model::Omni12Flash, Mode::T2v, Some(2), Resolution::P360).is_err());
         assert!(wire_key(Model::Veo31Lite, Mode::Edit, None, Resolution::P720).is_err());
@@ -359,8 +420,14 @@ mod tests {
     #[test]
     fn estimates() {
         assert_eq!(estimate_credits(Model::Omni12Flash, 8, Resolution::P360), 8);
-        assert_eq!(estimate_credits(Model::Omni12Flash, 8, Resolution::P720), 24);
-        assert_eq!(estimate_credits(Model::Omni12Flash, 15, Resolution::P360), 20);
+        assert_eq!(
+            estimate_credits(Model::Omni12Flash, 8, Resolution::P720),
+            24
+        );
+        assert_eq!(
+            estimate_credits(Model::Omni12Flash, 15, Resolution::P360),
+            20
+        );
         assert_eq!(estimate_credits(Model::Veo31Lite, 8, Resolution::P720), 10);
     }
 
@@ -381,15 +448,53 @@ mod tests {
     }
 
     fn catalog() -> Value {
-        json!([[null, null, null, null, [
-            ["Omni 1.2 Flash", [
-                ["macaron_cookie_t2v_4s_360p", null, null, null, [[1, [[null, 4]]], [2, [[null, 4]]], [3, [[null, 4]]]]],
-                ["macaron_cookie_t2v_15s", null, null, null, [[1, [null, []]], [2, [[null, 60]]], [3, [[null, 60]]]]]
-            ], true, "macaron_cookie", "omni", null, null],
-            ["Veo 3.1 - Lite", [
-                ["veo_3_1_t2v_lite", null, null, null, [[1, [[null, 10]]], [2, [[null, 10]]], [3, [[null, 5]]]]]
-            ], true, "veo_3_1_lite", null, null, null]
-        ]]])
+        json!([[
+            null,
+            null,
+            null,
+            null,
+            [
+                [
+                    "Omni 1.2 Flash",
+                    [
+                        [
+                            "macaron_cookie_t2v_4s_360p",
+                            null,
+                            null,
+                            null,
+                            [[1, [[null, 4]]], [2, [[null, 4]]], [3, [[null, 4]]]]
+                        ],
+                        [
+                            "macaron_cookie_t2v_15s",
+                            null,
+                            null,
+                            null,
+                            [[1, [null, []]], [2, [[null, 60]]], [3, [[null, 60]]]]
+                        ]
+                    ],
+                    true,
+                    "macaron_cookie",
+                    "omni",
+                    null,
+                    null
+                ],
+                [
+                    "Veo 3.1 - Lite",
+                    [[
+                        "veo_3_1_t2v_lite",
+                        null,
+                        null,
+                        null,
+                        [[1, [[null, 10]]], [2, [[null, 10]]], [3, [[null, 5]]]]
+                    ]],
+                    true,
+                    "veo_3_1_lite",
+                    null,
+                    null,
+                    null
+                ]
+            ]
+        ]])
     }
 
     #[test]
@@ -397,11 +502,23 @@ mod tests {
         let fams = parse_catalog(&catalog());
         assert_eq!(fams.len(), 2);
         assert_eq!(fams[0].key, "macaron_cookie");
-        assert_eq!(catalog_price(&fams, "macaron_cookie_t2v_4s_360p", None).unwrap(), Some(4));
-        assert_eq!(catalog_price(&fams, "veo_3_1_t2v_lite", None).unwrap(), Some(10));
-        assert_eq!(catalog_price(&fams, "veo_3_1_t2v_lite", Some(3)).unwrap(), Some(5));
+        assert_eq!(
+            catalog_price(&fams, "macaron_cookie_t2v_4s_360p", None).unwrap(),
+            Some(4)
+        );
+        assert_eq!(
+            catalog_price(&fams, "veo_3_1_t2v_lite", None).unwrap(),
+            Some(10)
+        );
+        assert_eq!(
+            catalog_price(&fams, "veo_3_1_t2v_lite", Some(3)).unwrap(),
+            Some(5)
+        );
         assert!(catalog_price(&fams, "macaron_cookie_t2v_15s", Some(1)).is_err());
-        assert_eq!(catalog_price(&fams, "macaron_cookie_t2v_15s", None).unwrap(), Some(60));
+        assert_eq!(
+            catalog_price(&fams, "macaron_cookie_t2v_15s", None).unwrap(),
+            Some(60)
+        );
         assert!(catalog_price(&fams, "nope", None).is_err());
     }
 }

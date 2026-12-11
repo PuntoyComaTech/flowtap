@@ -30,13 +30,25 @@ pub struct UploadedVideo {
 pub fn parse_video_upload_reply(raw: &str, project_id: &str) -> Option<UploadedVideo> {
     let v: Value = serde_json::from_str(raw.trim()).ok()?;
     let media = v.get("media");
-    let workflow = v.get("mediaId").or_else(|| media.and_then(|m| m.get("name"))).and_then(Value::as_str)?;
-    let media_id = media.and_then(|m| m.get("workflowId")).or_else(|| v.get("workflowId")).and_then(Value::as_str)?;
+    let workflow = v
+        .get("mediaId")
+        .or_else(|| media.and_then(|m| m.get("name")))
+        .and_then(Value::as_str)?;
+    let media_id = media
+        .and_then(|m| m.get("workflowId"))
+        .or_else(|| v.get("workflowId"))
+        .and_then(Value::as_str)?;
     let workflow = workflow.rsplit('/').next().unwrap_or(workflow);
-    if !crate::wire::is_uuid(media_id) || !crate::wire::is_uuid(workflow) || media_id.eq_ignore_ascii_case(project_id) {
+    if !crate::wire::is_uuid(media_id)
+        || !crate::wire::is_uuid(workflow)
+        || media_id.eq_ignore_ascii_case(project_id)
+    {
         return None;
     }
-    Some(UploadedVideo { media_id: media_id.to_string(), workflow_id: workflow.to_string() })
+    Some(UploadedVideo {
+        media_id: media_id.to_string(),
+        workflow_id: workflow.to_string(),
+    })
 }
 
 const CLICK_ADD_JS: &str = r#"(() => {
@@ -65,7 +77,10 @@ async fn poll_js(page: &Page, js: &str, want: &str, timeout: Duration) -> Result
             return Ok(());
         }
         if tokio::time::Instant::now() > deadline {
-            return Err(Error::Ui(format!("Flow's page did not reach the expected state ({})", v.as_str().unwrap_or("?"))));
+            return Err(Error::Ui(format!(
+                "Flow's page did not reach the expected state ({})",
+                v.as_str().unwrap_or("?")
+            )));
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
@@ -87,8 +102,13 @@ pub async fn upload_video(page: &Page, project_id: &str, path: &Path) -> Result<
     let size = std::fs::metadata(&abs)?.len();
     let cdp: &Cdp = page.cdp();
     let mut events = cdp.events();
-    page.call("Network.enable", json!({ "maxPostDataSize": 0 })).await?;
-    page.call("Page.setInterceptFileChooserDialog", json!({ "enabled": true })).await?;
+    page.call("Network.enable", json!({ "maxPostDataSize": 0 }))
+        .await?;
+    page.call(
+        "Page.setInterceptFileChooserDialog",
+        json!({ "enabled": true }),
+    )
+    .await?;
 
     let result = async {
         if page.eval(CLICK_ADD_JS).await?.as_str() != Some("ok") {
@@ -172,7 +192,12 @@ pub async fn upload_video(page: &Page, project_id: &str, path: &Path) -> Result<
         }
     }
     .await;
-    let _ = page.call("Page.setInterceptFileChooserDialog", json!({ "enabled": false })).await;
+    let _ = page
+        .call(
+            "Page.setInterceptFileChooserDialog",
+            json!({ "enabled": false }),
+        )
+        .await;
     result
 }
 
@@ -187,7 +212,12 @@ pub struct CapturedCall {
 /// Pause every batchexecute request of `page`; return the first billed submit. Non-billed
 /// requests continue untouched. The billed one is aborted (`abort = true`, nothing spent) or
 /// let through (the owner's own click spends as usual).
-pub async fn capture_billed(page: &Page, abort: bool, timeout: Duration, billed: &[&str]) -> Result<CapturedCall> {
+pub async fn capture_billed(
+    page: &Page,
+    abort: bool,
+    timeout: Duration,
+    billed: &[&str],
+) -> Result<CapturedCall> {
     let mut events = page.cdp().events();
     page.call(
         "Fetch.enable",
@@ -198,7 +228,10 @@ pub async fn capture_billed(page: &Page, abort: bool, timeout: Duration, billed:
     let out = loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            break Err(Error::Timeout { detail: "no submit was made in Flow's window".into(), charged: crate::error::Charged::No });
+            break Err(Error::Timeout {
+                detail: "no submit was made in Flow's window".into(),
+                charged: crate::error::Charged::No,
+            });
         }
         let ev = match tokio::time::timeout(remaining, events.recv()).await {
             Ok(Ok(ev)) => ev,
@@ -206,33 +239,63 @@ pub async fn capture_billed(page: &Page, abort: bool, timeout: Duration, billed:
             Ok(Err(_)) => break Err(Error::Browser("DevTools connection closed".into())),
             Err(_) => continue,
         };
-        if ev.method != "Fetch.requestPaused" || ev.session_id.as_deref() != Some(&page.session_id) {
+        if ev.method != "Fetch.requestPaused" || ev.session_id.as_deref() != Some(&page.session_id)
+        {
             continue;
         }
-        let request_id = ev.params.get("requestId").and_then(Value::as_str).unwrap_or_default().to_string();
-        let url = ev.params.pointer("/request/url").and_then(Value::as_str).unwrap_or_default().to_string();
+        let request_id = ev
+            .params
+            .get("requestId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let url = ev
+            .params
+            .pointer("/request/url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         let body = request_body(&ev.params);
         let calls = crate::wire::decode_body(&body);
         let parsed = url::Url::parse(&url).ok();
         let url_rpc = parsed
             .as_ref()
-            .and_then(|u| u.query_pairs().find(|(k, _)| k == "rpcids").map(|(_, v)| v.into_owned()))
+            .and_then(|u| {
+                u.query_pairs()
+                    .find(|(k, _)| k == "rpcids")
+                    .map(|(_, v)| v.into_owned())
+            })
             .unwrap_or_default();
-        let source_path = parsed.as_ref().and_then(|u| u.query_pairs().find(|(k, _)| k == "source-path").map(|(_, v)| v.into_owned()));
-        let hit = calls.into_iter().find(|(r, _)| billed.contains(&r.as_str()) || (billed.contains(&url_rpc.as_str()) && url_rpc == *r));
+        let source_path = parsed.as_ref().and_then(|u| {
+            u.query_pairs()
+                .find(|(k, _)| k == "source-path")
+                .map(|(_, v)| v.into_owned())
+        });
+        let hit = calls.into_iter().find(|(r, _)| {
+            billed.contains(&r.as_str()) || (billed.contains(&url_rpc.as_str()) && url_rpc == *r)
+        });
         match hit {
             Some((rpcid, payload)) => {
-                let method = if abort { "Fetch.failRequest" } else { "Fetch.continueRequest" };
+                let method = if abort {
+                    "Fetch.failRequest"
+                } else {
+                    "Fetch.continueRequest"
+                };
                 let params = if abort {
                     json!({ "requestId": request_id, "errorReason": "Aborted" })
                 } else {
                     json!({ "requestId": request_id })
                 };
                 page.call(method, params).await?;
-                break Ok(CapturedCall { rpcid, payload, source_path });
+                break Ok(CapturedCall {
+                    rpcid,
+                    payload,
+                    source_path,
+                });
             }
             None => {
-                page.call("Fetch.continueRequest", json!({ "requestId": request_id })).await?;
+                page.call("Fetch.continueRequest", json!({ "requestId": request_id }))
+                    .await?;
             }
         }
     };
@@ -241,7 +304,10 @@ pub async fn capture_billed(page: &Page, abort: bool, timeout: Duration, billed:
 }
 
 fn request_body(params: &Value) -> String {
-    if let Some(entries) = params.pointer("/request/postDataEntries").and_then(Value::as_array) {
+    if let Some(entries) = params
+        .pointer("/request/postDataEntries")
+        .and_then(Value::as_array)
+    {
         let mut bytes = Vec::new();
         for e in entries {
             if let Some(b) = e.get("bytes").and_then(Value::as_str)
@@ -254,7 +320,11 @@ fn request_body(params: &Value) -> String {
             return String::from_utf8_lossy(&bytes).into_owned();
         }
     }
-    params.pointer("/request/postData").and_then(Value::as_str).unwrap_or_default().to_string()
+    params
+        .pointer("/request/postData")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 #[cfg(test)]

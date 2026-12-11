@@ -45,7 +45,10 @@ pub enum Error {
     #[error("Flow refused the request as unusual activity (reCAPTCHA/WAF): {detail}")]
     Captcha { detail: String, charged: Charged },
     #[error("not enough credits: need {needed:?}, balance {balance:?}")]
-    InsufficientCredits { needed: Option<u32>, balance: Option<u32> },
+    InsufficientCredits {
+        needed: Option<u32>,
+        balance: Option<u32>,
+    },
     #[error("rate limited by Flow: {detail}")]
     RateLimited { detail: String, retry_after_s: u64 },
     #[error("Flow refused the content: {0}")]
@@ -61,7 +64,12 @@ pub enum Error {
     #[error("outcome unknown, not resent: {detail}")]
     Indeterminate { detail: String },
     #[error("Flow rejected the request (code {code:?}, reasons {reasons:?}): {detail}")]
-    Rejected { code: Option<i64>, reasons: Vec<String>, detail: String, charged: Charged },
+    Rejected {
+        code: Option<i64>,
+        reasons: Vec<String>,
+        detail: String,
+        charged: Charged,
+    },
     #[error("the generation failed in Flow: {0}")]
     GenerationFailed(String),
     #[error("Flow's wire format changed: {0}")]
@@ -180,7 +188,9 @@ impl Error {
         match self {
             Error::InvalidInput(_) | Error::Config(_) | Error::Unsupported(_) => 2,
             Error::NoSession(_) | Error::SessionExpired(_) => 10,
-            Error::NeedsOwner(_) | Error::UploadTermsRequired(_) | Error::UnverifiedShape { .. } => 11,
+            Error::NeedsOwner(_)
+            | Error::UploadTermsRequired(_)
+            | Error::UnverifiedShape { .. } => 11,
             Error::Captcha { .. } => 12,
             Error::RateLimited { .. } => 13,
             Error::InsufficientCredits { .. } => 14,

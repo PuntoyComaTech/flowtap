@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use flowtap::config::SessionSource;
-use flowtap::{Aspect, Config, Error, Flow, GenRequest, Mode, Model, Resolution, Scale, UpscaleRequest};
+use flowtap::{
+    Aspect, Config, Error, Flow, GenRequest, Mode, Model, Resolution, Scale, UpscaleRequest,
+};
 use serde::Serialize;
 use serde_json::json;
 
@@ -13,7 +15,11 @@ use serde_json::json;
 mod mcp;
 
 #[derive(Parser)]
-#[command(name = "flowtap", version, about = "Drive Google Flow: session, credits, upload, Omni 1.2 Flash edit, upscale, download")]
+#[command(
+    name = "flowtap",
+    version,
+    about = "Drive Google Flow: session, credits, upload, Omni 1.2 Flash edit, upscale, download"
+)]
 struct Cli {
     /// Print one JSON object per command (for scripts).
     #[arg(long, global = true)]
@@ -267,8 +273,16 @@ impl GenArgs {
             start_image: self.quote_image.clone(),
             references: self.references.clone(),
             duration_s: self.duration,
-            aspect: self.aspect.as_deref().map(str::parse::<Aspect>).transpose()?,
-            resolution: self.resolution.as_deref().map(str::parse::<Resolution>).transpose()?,
+            aspect: self
+                .aspect
+                .as_deref()
+                .map(str::parse::<Aspect>)
+                .transpose()?,
+            resolution: self
+                .resolution
+                .as_deref()
+                .map(str::parse::<Resolution>)
+                .transpose()?,
             project: self.project.clone(),
             download: !self.no_download,
             out: self.out.clone(),
@@ -288,7 +302,12 @@ fn print<T: Serialize>(json_mode: bool, v: &T) {
     }
 }
 
-async fn generate(flow: &Flow, json_mode: bool, req: GenRequest, dry_run: bool) -> flowtap::Result<()> {
+async fn generate(
+    flow: &Flow,
+    json_mode: bool,
+    req: GenRequest,
+    dry_run: bool,
+) -> flowtap::Result<()> {
     if dry_run {
         let plan = flow.plan(&req).await?;
         print(json_mode, &plan);
@@ -339,8 +358,16 @@ async fn dispatch(flow: &Flow, j: bool, cmd: Cmd) -> flowtap::Result<()> {
             let fams = flow.catalog().await?;
             let rows: Vec<_> = fams
                 .iter()
-                .flat_map(|f| f.usages.iter().map(move |(k, t)| json!({ "family": f.display_name, "key": k, "tiers": t })))
-                .filter(|r| filter.as_deref().is_none_or(|f| r["key"].as_str().unwrap_or_default().contains(f)))
+                .flat_map(|f| {
+                    f.usages.iter().map(
+                        move |(k, t)| json!({ "family": f.display_name, "key": k, "tiers": t }),
+                    )
+                })
+                .filter(|r| {
+                    filter
+                        .as_deref()
+                        .is_none_or(|f| r["key"].as_str().unwrap_or_default().contains(f))
+                })
                 .collect();
             print(j, &rows);
         }
@@ -351,7 +378,8 @@ async fn dispatch(flow: &Flow, j: bool, cmd: Cmd) -> flowtap::Result<()> {
                 if !flowtap::wire::is_uuid(&id) {
                     return Err(Error::InvalidInput("a project id is a UUID".into()));
                 }
-                flow.ledger().set_setting("default_project", &id.to_lowercase())?;
+                flow.ledger()
+                    .set_setting("default_project", &id.to_lowercase())?;
                 print(j, &json!({ "default_project": id.to_lowercase() }));
             }
         },
@@ -361,7 +389,11 @@ async fn dispatch(flow: &Flow, j: bool, cmd: Cmd) -> flowtap::Result<()> {
         }
         Cmd::Upload { file, project } => {
             let project = flow.ensure_project(project.as_deref()).await?;
-            let ext = file.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+            let ext = file
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
             if ["mp4", "m4v", "mov", "3gp", "avi"].contains(&ext.as_str()) {
                 print(j, &flow.upload_video(&file, &project).await?);
             } else {
@@ -390,12 +422,33 @@ async fn dispatch(flow: &Flow, j: bool, cmd: Cmd) -> flowtap::Result<()> {
             generate(flow, j, req, g.dry_run).await?;
         }
         Cmd::R2v { g } => generate(flow, j, g.request(Mode::R2v)?, g.dry_run).await?,
-        Cmd::Upscale { source, scale, project, out } => {
+        Cmd::Upscale {
+            source,
+            scale,
+            project,
+            out,
+        } => {
             let scale: Scale = scale.parse()?;
-            print(j, &flow.upscale(UpscaleRequest { source, scale, project, out }).await?);
+            print(
+                j,
+                &flow
+                    .upscale(UpscaleRequest {
+                        source,
+                        scale,
+                        project,
+                        out,
+                    })
+                    .await?,
+            );
         }
-        Cmd::Download { source, project, out } => {
-            let p = flow.download(&source, project.as_deref(), out.as_deref()).await?;
+        Cmd::Download {
+            source,
+            project,
+            out,
+        } => {
+            let p = flow
+                .download(&source, project.as_deref(), out.as_deref())
+                .await?;
             print(j, &json!({ "path": p }));
         }
         Cmd::Job(c) => match c {
@@ -410,7 +463,9 @@ async fn dispatch(flow: &Flow, j: bool, cmd: Cmd) -> flowtap::Result<()> {
                         .into_iter()
                         .map(|(id, r)| match r {
                             Ok(v) => json!({ "job": id, "ok": true, "result": v }),
-                            Err(e) => json!({ "job": id, "ok": false, "error": e.to_json()["error"] }),
+                            Err(e) => {
+                                json!({ "job": id, "ok": false, "error": e.to_json()["error"] })
+                            }
                         })
                         .collect();
                     print(j, &rows);
@@ -431,10 +486,23 @@ async fn dispatch(flow: &Flow, j: bool, cmd: Cmd) -> flowtap::Result<()> {
                 }),
             );
         }
-        Cmd::Capture { project, let_through, timeout_s } => {
-            print(j, &flow.capture(&project, !let_through, Duration::from_secs(timeout_s)).await?);
+        Cmd::Capture {
+            project,
+            let_through,
+            timeout_s,
+        } => {
+            print(
+                j,
+                &flow
+                    .capture(&project, !let_through, Duration::from_secs(timeout_s))
+                    .await?,
+            );
         }
-        Cmd::RawRead { rpc, payload, source_path } => {
+        Cmd::RawRead {
+            rpc,
+            payload,
+            source_path,
+        } => {
             let payload: serde_json::Value = serde_json::from_str(&payload)?;
             print(j, &flow.raw_read(&rpc, payload, &source_path).await?);
         }
@@ -446,8 +514,12 @@ async fn dispatch(flow: &Flow, j: bool, cmd: Cmd) -> flowtap::Result<()> {
 }
 
 fn init_logging() {
-    let filter = tracing_subscriber::EnvFilter::try_from_env("FLOWTAP_LOG").unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).try_init();
+    let filter = tracing_subscriber::EnvFilter::try_from_env("FLOWTAP_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
 }
 
 #[tokio::main]
@@ -472,7 +544,11 @@ async fn main() {
             if json_mode {
                 println!("{}", e.to_json());
             } else {
-                eprintln!("error ({}): {}", e.kind(), flowtap::redact::redact(&e.to_string()));
+                eprintln!(
+                    "error ({}): {}",
+                    e.kind(),
+                    flowtap::redact::redact(&e.to_string())
+                );
                 eprintln!("charged: {:?}, next: {:?}", e.charged(), e.next_action());
             }
             std::process::exit(e.exit_code());
@@ -492,8 +568,21 @@ mod tests {
 
     #[test]
     fn edit_args_parse() {
-        let cli = Cli::try_parse_from(["flowtap", "--json", "edit", "a.mp4", "-p", "x", "--ref", "r.png", "--dry-run"]).unwrap();
-        let Cmd::Edit { source, g } = cli.cmd else { panic!() };
+        let cli = Cli::try_parse_from([
+            "flowtap",
+            "--json",
+            "edit",
+            "a.mp4",
+            "-p",
+            "x",
+            "--ref",
+            "r.png",
+            "--dry-run",
+        ])
+        .unwrap();
+        let Cmd::Edit { source, g } = cli.cmd else {
+            panic!()
+        };
         assert_eq!(source, "a.mp4");
         let req = g.request(Mode::Edit).unwrap();
         assert_eq!(req.references, vec!["r.png".to_string()]);

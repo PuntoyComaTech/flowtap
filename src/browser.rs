@@ -36,7 +36,10 @@ pub struct Browser {
 
 impl std::fmt::Debug for Browser {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Browser").field("visibility", &self.visibility).field("owned", &self.child.is_some()).finish()
+        f.debug_struct("Browser")
+            .field("visibility", &self.visibility)
+            .field("owned", &self.child.is_some())
+            .finish()
     }
 }
 
@@ -53,7 +56,11 @@ const LOCK_WAIT: Duration = Duration::from_secs(120);
 fn lock_profile(profile_dir: &Path) -> Result<std::fs::File> {
     std::fs::create_dir_all(profile_dir)?;
     let path = profile_dir.with_extension("lock");
-    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)?;
     let start = std::time::Instant::now();
     loop {
         match file.try_lock() {
@@ -70,7 +77,9 @@ fn lock_profile(profile_dir: &Path) -> Result<std::fs::File> {
 }
 
 async fn read_active_port(profile_dir: &Path) -> Option<(u16, String)> {
-    let text = tokio::fs::read_to_string(profile_dir.join("DevToolsActivePort")).await.ok()?;
+    let text = tokio::fs::read_to_string(profile_dir.join("DevToolsActivePort"))
+        .await
+        .ok()?;
     let mut lines = text.lines();
     let port: u16 = lines.next()?.trim().parse().ok()?;
     let path = lines.next()?.trim().to_string();
@@ -78,9 +87,16 @@ async fn read_active_port(profile_dir: &Path) -> Option<(u16, String)> {
 }
 
 async fn endpoint_alive(port: u16) -> bool {
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(2)).no_proxy().build();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .no_proxy()
+        .build();
     let Ok(client) = client else { return false };
-    client.get(format!("http://127.0.0.1:{port}/json/version")).send().await.is_ok()
+    client
+        .get(format!("http://127.0.0.1:{port}/json/version"))
+        .send()
+        .await
+        .is_ok()
 }
 
 impl Browser {
@@ -104,7 +120,10 @@ impl Browser {
         let _ = tokio::fs::remove_file(profile_dir.join("DevToolsActivePort")).await;
 
         if !cfg.executable.exists() {
-            return Err(Error::Config(format!("browser not found at {}", cfg.executable.display())));
+            return Err(Error::Config(format!(
+                "browser not found at {}",
+                cfg.executable.display()
+            )));
         }
         let mut cmd = tokio::process::Command::new(&cfg.executable);
         cmd.arg(format!("--user-data-dir={}", profile_dir.display()))
@@ -127,7 +146,9 @@ impl Browser {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| Error::Browser(format!("cannot start {}: {e}", cfg.executable.display())))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            Error::Browser(format!("cannot start {}: {e}", cfg.executable.display()))
+        })?;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(cfg.launch_timeout_s);
         let (port, path) = loop {
@@ -141,7 +162,9 @@ impl Browser {
                 )));
             }
             if tokio::time::Instant::now() > deadline {
-                return Err(Error::Browser("browser did not open its DevTools port in time".into()));
+                return Err(Error::Browser(
+                    "browser did not open its DevTools port in time".into(),
+                ));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
@@ -149,14 +172,35 @@ impl Browser {
         Self::finish(cdp, Some(child), lock, visibility).await
     }
 
-    async fn finish(cdp: Cdp, child: Option<tokio::process::Child>, lock: std::fs::File, visibility: Visibility) -> Result<Self> {
+    async fn finish(
+        cdp: Cdp,
+        child: Option<tokio::process::Child>,
+        lock: std::fs::File,
+        visibility: Visibility,
+    ) -> Result<Self> {
         let version = cdp.call("Browser.getVersion", json!({}), None).await?;
-        let product = version.get("product").and_then(Value::as_str).unwrap_or("Chrome/0");
-        let major = product.split('/').nth(1).and_then(|v| v.split('.').next()).unwrap_or("0").to_string();
+        let product = version
+            .get("product")
+            .and_then(Value::as_str)
+            .unwrap_or("Chrome/0");
+        let major = product
+            .split('/')
+            .nth(1)
+            .and_then(|v| v.split('.').next())
+            .unwrap_or("0")
+            .to_string();
         // A reduced desktop UA, as a regular (non-headless) browser sends it.
-        let user_agent =
-            format!("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36");
-        Ok(Browser { cdp, child, _lock: lock, visibility, user_agent, major })
+        let user_agent = format!(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+        );
+        Ok(Browser {
+            cdp,
+            child,
+            _lock: lock,
+            visibility,
+            user_agent,
+            major,
+        })
     }
 
     /// The CDP connection.
@@ -181,7 +225,10 @@ impl Browser {
 
     /// Open a new page and attach to it.
     pub async fn new_page(&self) -> Result<Page> {
-        let created = self.cdp.call("Target.createTarget", json!({ "url": "about:blank" }), None).await?;
+        let created = self
+            .cdp
+            .call("Target.createTarget", json!({ "url": "about:blank" }), None)
+            .await?;
         let target_id = created
             .get("targetId")
             .and_then(Value::as_str)
@@ -189,14 +236,22 @@ impl Browser {
             .to_string();
         let attached = self
             .cdp
-            .call("Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }), None)
+            .call(
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+                None,
+            )
             .await?;
         let session_id = attached
             .get("sessionId")
             .and_then(Value::as_str)
             .ok_or_else(|| Error::Browser("attachToTarget returned no sessionId".into()))?
             .to_string();
-        let page = Page { cdp: self.cdp.clone(), session_id, target_id };
+        let page = Page {
+            cdp: self.cdp.clone(),
+            session_id,
+            target_id,
+        };
         page.call("Page.enable", json!({})).await?;
         if self.visibility == Visibility::Headless {
             // Headless Chromium names itself in the UA and client hints; present a desktop browser.
@@ -225,14 +280,20 @@ impl Browser {
     /// Every cookie in the profile (browser-wide), values wrapped as secrets.
     pub async fn cookies(&self) -> Result<Vec<Cookie>> {
         let res = self.cdp.call("Storage.getCookies", json!({}), None).await?;
-        let list = res.get("cookies").and_then(Value::as_array).cloned().unwrap_or_default();
+        let list = res
+            .get("cookies")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         Ok(list.iter().filter_map(cookie_from_cdp).collect())
     }
 
     /// Replace the profile's cookies for the Flow session domains with `cookies`.
     pub async fn set_cookies(&self, cookies: &[Cookie]) -> Result<()> {
         let params: Vec<Value> = cookies.iter().map(cookie_to_cdp).collect();
-        self.cdp.call("Storage.setCookies", json!({ "cookies": params }), None).await?;
+        self.cdp
+            .call("Storage.setCookies", json!({ "cookies": params }), None)
+            .await?;
         Ok(())
     }
 
@@ -240,7 +301,10 @@ impl Browser {
     pub async fn clear_flow_cookies(&self) -> Result<()> {
         let existing = self.cookies().await?;
         let page = self.new_page().await?;
-        for c in existing.iter().filter(|c| crate::cookies::is_flow_session_domain(&c.host_key)) {
+        for c in existing
+            .iter()
+            .filter(|c| crate::cookies::is_flow_session_domain(&c.host_key))
+        {
             let mut p = json!({ "name": c.name, "path": c.path });
             if c.host_key.starts_with('.') {
                 p["domain"] = json!(c.host_key);
@@ -255,7 +319,10 @@ impl Browser {
 
     /// Close the browser (only one flowtap launched; an attached leftover is closed too).
     pub async fn close(mut self) {
-        let _ = self.cdp.call_timeout("Browser.close", json!({}), None, Duration::from_secs(5)).await;
+        let _ = self
+            .cdp
+            .call_timeout("Browser.close", json!({}), None, Duration::from_secs(5))
+            .await;
         if let Some(mut child) = self.child.take() {
             match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
                 Ok(_) => {}
@@ -274,8 +341,15 @@ impl Page {
     }
 
     /// Send a command with a timeout.
-    pub async fn call_timeout(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
-        self.cdp.call_timeout(method, params, Some(&self.session_id), timeout).await
+    pub async fn call_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.cdp
+            .call_timeout(method, params, Some(&self.session_id), timeout)
+            .await
     }
 
     /// The CDP connection (for event subscriptions).
@@ -302,7 +376,12 @@ impl Page {
 
     /// The page URL.
     pub async fn url(&self) -> Result<String> {
-        Ok(self.eval("location.href").await?.as_str().unwrap_or_default().to_string())
+        Ok(self
+            .eval("location.href")
+            .await?
+            .as_str()
+            .unwrap_or_default()
+            .to_string())
     }
 
     /// Navigate and wait until the document is loaded (or `timeout`).
@@ -318,7 +397,11 @@ impl Page {
             if let Ok(Value::Array(v)) = state
                 && v.first().and_then(Value::as_str) == Some("complete")
             {
-                return Ok(v.get(1).and_then(Value::as_str).unwrap_or_default().to_string());
+                return Ok(v
+                    .get(1)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string());
             }
             if tokio::time::Instant::now() > deadline {
                 return self.url().await;
@@ -349,17 +432,31 @@ impl Page {
             let out = self.eval_timeout(&script, Duration::from_secs(30)).await;
             match out {
                 Ok(v) => {
-                    if let Some(t) = v.get("token").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+                    if let Some(t) = v
+                        .get("token")
+                        .and_then(Value::as_str)
+                        .filter(|t| !t.is_empty())
+                    {
                         return Ok(Secret::new(t));
                     }
-                    let err = v.get("err").and_then(Value::as_str).unwrap_or("empty token").to_string();
+                    let err = v
+                        .get("err")
+                        .and_then(Value::as_str)
+                        .unwrap_or("empty token")
+                        .to_string();
                     if tokio::time::Instant::now() > deadline {
-                        return Err(Error::Captcha { detail: format!("could not mint a reCAPTCHA token ({err})"), charged: crate::error::Charged::No });
+                        return Err(Error::Captcha {
+                            detail: format!("could not mint a reCAPTCHA token ({err})"),
+                            charged: crate::error::Charged::No,
+                        });
                     }
                 }
                 Err(e) => {
                     if tokio::time::Instant::now() > deadline {
-                        return Err(Error::Captcha { detail: format!("reCAPTCHA mint failed: {e}"), charged: crate::error::Charged::No });
+                        return Err(Error::Captcha {
+                            detail: format!("reCAPTCHA mint failed: {e}"),
+                            charged: crate::error::Charged::No,
+                        });
                     }
                 }
             }
@@ -378,12 +475,18 @@ impl Page {
     pub async fn local_storage_set(&self, key: &str, value: &str) -> Result<()> {
         let k = serde_json::to_string(key)?;
         let v = serde_json::to_string(value)?;
-        self.eval(&format!("localStorage.setItem({k}, {v})")).await?;
+        self.eval(&format!("localStorage.setItem({k}, {v})"))
+            .await?;
         Ok(())
     }
 
     /// POST `body` to a same-origin `path` with the page's own `fetch` (cookies included).
-    pub async fn fetch_post(&self, path_and_query: &str, body: &str, timeout: Duration) -> Result<(u16, String)> {
+    pub async fn fetch_post(
+        &self,
+        path_and_query: &str,
+        body: &str,
+        timeout: Duration,
+    ) -> Result<(u16, String)> {
         let url = serde_json::to_string(path_and_query)?;
         let body = serde_json::to_string(body)?;
         let script = format!(
@@ -395,7 +498,11 @@ impl Page {
         );
         let v = self.eval_timeout(&script, timeout).await?;
         let status = v.get(0).and_then(Value::as_u64).unwrap_or(0) as u16;
-        let text = v.get(1).and_then(Value::as_str).unwrap_or_default().to_string();
+        let text = v
+            .get(1)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         Ok((status, text))
     }
 
@@ -403,7 +510,12 @@ impl Page {
     pub async fn close(&self) {
         let _ = self
             .cdp
-            .call_timeout("Target.closeTarget", json!({ "targetId": self.target_id }), None, Duration::from_secs(5))
+            .call_timeout(
+                "Target.closeTarget",
+                json!({ "targetId": self.target_id }),
+                None,
+                Duration::from_secs(5),
+            )
             .await;
     }
 }
@@ -412,7 +524,11 @@ fn cookie_from_cdp(v: &Value) -> Option<Cookie> {
     let name = v.get("name")?.as_str()?.to_string();
     let value = v.get("value")?.as_str()?.to_string();
     let domain = v.get("domain")?.as_str()?.to_string();
-    let expires = v.get("expires").and_then(Value::as_f64).filter(|e| *e > 0.0).map(|e| e as i64);
+    let expires = v
+        .get("expires")
+        .and_then(Value::as_f64)
+        .filter(|e| *e > 0.0)
+        .map(|e| e as i64);
     let same_site = match v.get("sameSite").and_then(Value::as_str) {
         Some("Strict") => SameSite::Strict,
         Some("Lax") => SameSite::Lax,
@@ -423,7 +539,11 @@ fn cookie_from_cdp(v: &Value) -> Option<Cookie> {
         name,
         value: Secret::new(value),
         host_key: domain,
-        path: v.get("path").and_then(Value::as_str).unwrap_or("/").to_string(),
+        path: v
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("/")
+            .to_string(),
         expires,
         secure: v.get("secure").and_then(Value::as_bool).unwrap_or(false),
         http_only: v.get("httpOnly").and_then(Value::as_bool).unwrap_or(false),
@@ -458,14 +578,22 @@ pub fn cookie_to_cdp(c: &Cookie) -> Value {
 pub fn cookie_header(cookies: &[Cookie], host: &str, now: i64) -> Option<Secret> {
     let mut pairs: Vec<&Cookie> = cookies
         .iter()
-        .filter(|c| crate::cookies::is_flow_session_domain(&c.host_key) && c.matches_host(host) && !c.is_expired(now))
+        .filter(|c| {
+            crate::cookies::is_flow_session_domain(&c.host_key)
+                && c.matches_host(host)
+                && !c.is_expired(now)
+        })
         .collect();
     // Longer paths first, as browsers order them.
     pairs.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
     if pairs.is_empty() {
         return None;
     }
-    let header = pairs.iter().map(|c| format!("{}={}", c.name, c.value.expose())).collect::<Vec<_>>().join("; ");
+    let header = pairs
+        .iter()
+        .map(|c| format!("{}={}", c.name, c.value.expose()))
+        .collect::<Vec<_>>()
+        .join("; ");
     Some(Secret::new(header))
 }
 

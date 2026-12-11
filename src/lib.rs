@@ -30,6 +30,8 @@ pub mod wire;
 
 pub use config::Config;
 pub use error::{Charged, Error, NextAction, Result};
-pub use flow::{Credits, Flow, GenRequest, JobResult, MediaItem, Plan, ProjectInfo, UpscaleRequest};
+pub use flow::{
+    Credits, Flow, GenRequest, JobResult, MediaItem, Plan, ProjectInfo, UpscaleRequest,
+};
 pub use ledger::{Job, State};
 pub use models::{Aspect, Mode, Model, Resolution, Scale};

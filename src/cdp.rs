@@ -43,7 +43,9 @@ pub struct Cdp {
 
 impl std::fmt::Debug for Cdp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Cdp").field("closed", &self.inner.closed.load(Ordering::Relaxed)).finish()
+        f.debug_struct("Cdp")
+            .field("closed", &self.inner.closed.load(Ordering::Relaxed))
+            .finish()
     }
 }
 
@@ -53,7 +55,9 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 impl Cdp {
     /// Connect to `ws_url` (the browser's `webSocketDebuggerUrl`).
     pub async fn connect(ws_url: &str) -> Result<Self> {
-        let config = WebSocketConfig::default().max_message_size(None).max_frame_size(None);
+        let config = WebSocketConfig::default()
+            .max_message_size(None)
+            .max_frame_size(None);
         let (ws, _) = tokio_tungstenite::connect_async_with_config(ws_url, Some(config), true)
             .await
             .map_err(|e| Error::Browser(format!("DevTools connect failed: {e}")))?;
@@ -84,12 +88,18 @@ impl Cdp {
                     Ok(Message::Close(_)) | Err(_) => break,
                     Ok(_) => continue,
                 };
-                let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
                 if let Some(id) = v.get("id").and_then(Value::as_u64) {
                     let tx = reader.pending.lock().await.remove(&id);
                     if let Some(tx) = tx {
                         let res = match v.get("error") {
-                            Some(err) => Err(err.get("message").and_then(Value::as_str).unwrap_or("CDP error").to_string()),
+                            Some(err) => Err(err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("CDP error")
+                                .to_string()),
                             None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
                         };
                         let _ = tx.send(res);
@@ -98,7 +108,10 @@ impl Cdp {
                     let _ = reader.events.send(Event {
                         method: method.to_string(),
                         params: v.get("params").cloned().unwrap_or(Value::Null),
-                        session_id: v.get("sessionId").and_then(Value::as_str).map(str::to_string),
+                        session_id: v
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
                     });
                 }
             }
@@ -123,11 +136,18 @@ impl Cdp {
 
     /// Send one command and wait for its result.
     pub async fn call(&self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
-        self.call_timeout(method, params, session, DEFAULT_TIMEOUT).await
+        self.call_timeout(method, params, session, DEFAULT_TIMEOUT)
+            .await
     }
 
     /// Send one command with an explicit timeout.
-    pub async fn call_timeout(&self, method: &str, params: Value, session: Option<&str>, timeout: Duration) -> Result<Value> {
+    pub async fn call_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value> {
         if self.is_closed() {
             return Err(Error::Browser("DevTools connection closed".into()));
         }
@@ -144,11 +164,17 @@ impl Cdp {
             .map_err(|_| Error::Browser("DevTools writer stopped".into()))?;
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
-            Ok(Ok(Err(e))) => Err(Error::Browser(format!("{method}: {}", crate::redact::redact(&e)))),
+            Ok(Ok(Err(e))) => Err(Error::Browser(format!(
+                "{method}: {}",
+                crate::redact::redact(&e)
+            ))),
             Ok(Err(_)) => Err(Error::Browser(format!("{method}: connection dropped"))),
             Err(_) => {
                 self.inner.pending.lock().await.remove(&id);
-                Err(Error::Browser(format!("{method}: no answer within {}s", timeout.as_secs())))
+                Err(Error::Browser(format!(
+                    "{method}: no answer within {}s",
+                    timeout.as_secs()
+                )))
             }
         }
     }
@@ -165,11 +191,17 @@ impl Cdp {
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Err(Error::Browser(format!("no {method} event within {}s", timeout.as_secs())));
+                return Err(Error::Browser(format!(
+                    "no {method} event within {}s",
+                    timeout.as_secs()
+                )));
             }
             match tokio::time::timeout(remaining, rx.recv()).await {
                 Ok(Ok(ev)) => {
-                    if ev.method == method && (session.is_none() || ev.session_id.as_deref() == session) && pred(&ev.params) {
+                    if ev.method == method
+                        && (session.is_none() || ev.session_id.as_deref() == session)
+                        && pred(&ev.params)
+                    {
                         return Ok(ev.params);
                     }
                 }
@@ -177,7 +209,12 @@ impl Cdp {
                 Ok(Err(broadcast::error::RecvError::Closed)) => {
                     return Err(Error::Browser("DevTools connection closed".into()));
                 }
-                Err(_) => return Err(Error::Browser(format!("no {method} event within {}s", timeout.as_secs()))),
+                Err(_) => {
+                    return Err(Error::Browser(format!(
+                        "no {method} event within {}s",
+                        timeout.as_secs()
+                    )));
+                }
             }
         }
     }
@@ -191,9 +228,15 @@ pub fn evaluate_result(result: &Value) -> Result<Value> {
             .or_else(|| ex.get("text"))
             .and_then(Value::as_str)
             .unwrap_or("exception");
-        return Err(Error::Browser(format!("page script failed: {}", crate::redact::redact(text))));
+        return Err(Error::Browser(format!(
+            "page script failed: {}",
+            crate::redact::redact(text)
+        )));
     }
-    Ok(result.pointer("/result/value").cloned().unwrap_or(Value::Null))
+    Ok(result
+        .pointer("/result/value")
+        .cloned()
+        .unwrap_or(Value::Null))
 }
 
 #[cfg(test)]
@@ -205,6 +248,11 @@ mod tests {
         let ok = json!({"result": {"type": "string", "value": "x"}});
         assert_eq!(evaluate_result(&ok).unwrap(), json!("x"));
         let bad = json!({"result": {}, "exceptionDetails": {"text": "Uncaught", "exception": {"description": "Error: boom"}}});
-        assert!(evaluate_result(&bad).unwrap_err().to_string().contains("boom"));
+        assert!(
+            evaluate_result(&bad)
+                .unwrap_err()
+                .to_string()
+                .contains("boom")
+        );
     }
 }

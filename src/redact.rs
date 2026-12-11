@@ -89,7 +89,9 @@ mod tests {
     #[test]
     fn redacts_tokens_and_cookies() {
         let token = "A".repeat(200);
-        let s = format!("token {token} cookie SID=abc123; __Secure-1PSIDTS=sidts-xyz; url https://x/y?Signature=zzz&Expires=1");
+        let s = format!(
+            "token {token} cookie SID=abc123; __Secure-1PSIDTS=sidts-xyz; url https://x/y?Signature=zzz&Expires=1"
+        );
         let r = redact(&s);
         assert!(!r.contains(&token));
         assert!(!r.contains("abc123"));

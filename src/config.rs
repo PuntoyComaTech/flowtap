@@ -26,7 +26,9 @@ impl std::str::FromStr for SessionSource {
             "t3code" | "t3" => Ok(Self::T3code),
             "brave" => Ok(Self::Brave),
             "login" => Ok(Self::Login),
-            other => Err(Error::InvalidInput(format!("unknown session source {other:?} (t3code, brave, login)"))),
+            other => Err(Error::InvalidInput(format!(
+                "unknown session source {other:?} (t3code, brave, login)"
+            ))),
         }
     }
 }
@@ -95,7 +97,11 @@ impl Default for SessionConfig {
     fn default() -> Self {
         let home = home_dir();
         Self {
-            sources: vec![SessionSource::T3code, SessionSource::Brave, SessionSource::Login],
+            sources: vec![
+                SessionSource::T3code,
+                SessionSource::Brave,
+                SessionSource::Login,
+            ],
             t3code_dir: home.join(".config/t3code-v2"),
             t3code_keyring_application: "t3code".into(),
             brave_profile_dir: home.join(".config/BraveSoftware/Brave-Origin/Profile 2"),
@@ -147,7 +153,11 @@ pub struct SpendConfig {
 
 impl Default for SpendConfig {
     fn default() -> Self {
-        Self { max_credits_per_call: 60, max_credits_per_day: 600, concurrency: 1 }
+        Self {
+            max_credits_per_call: 60,
+            max_credits_per_day: 600,
+            concurrency: 1,
+        }
     }
 }
 
@@ -163,7 +173,12 @@ pub struct PollConfig {
 
 impl Default for PollConfig {
     fn default() -> Self {
-        Self { initial_interval_s: 5.0, max_interval_s: 20.0, backoff: 1.4, timeout_s: 900 }
+        Self {
+            initial_interval_s: 5.0,
+            max_interval_s: 20.0,
+            backoff: 1.4,
+            timeout_s: 900,
+        }
     }
 }
 
@@ -178,7 +193,11 @@ pub struct Defaults {
 
 impl Default for Defaults {
     fn default() -> Self {
-        Self { aspect: "9:16".into(), resolution: "360p".into(), download_dir: data_dir().join("downloads") }
+        Self {
+            aspect: "9:16".into(),
+            resolution: "360p".into(),
+            download_dir: data_dir().join("downloads"),
+        }
     }
 }
 
@@ -274,7 +293,9 @@ impl Config {
 
 /// The user's home directory.
 pub fn home_dir() -> PathBuf {
-    directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
+    directories::BaseDirs::new()
+        .map(|b| b.home_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// `~/.local/share/flowtap` (XDG data dir).
@@ -310,13 +331,22 @@ mod tests {
     fn empty_file_gives_defaults() {
         let cfg: Config = toml::from_str("").unwrap();
         assert_eq!(cfg.spend.concurrency, 1);
-        assert_eq!(cfg.session.sources, vec![SessionSource::T3code, SessionSource::Brave, SessionSource::Login]);
+        assert_eq!(
+            cfg.session.sources,
+            vec![
+                SessionSource::T3code,
+                SessionSource::Brave,
+                SessionSource::Login
+            ]
+        );
         assert_eq!(cfg.defaults.aspect, "9:16");
     }
 
     #[test]
     fn partial_file_overrides() {
-        let cfg: Config = toml::from_str("[spend]\nmax_credits_per_day = 10\n[session]\nsources = [\"brave\"]\n").unwrap();
+        let cfg: Config =
+            toml::from_str("[spend]\nmax_credits_per_day = 10\n[session]\nsources = [\"brave\"]\n")
+                .unwrap();
         assert_eq!(cfg.spend.max_credits_per_day, 10);
         assert_eq!(cfg.spend.max_credits_per_call, 60);
         assert_eq!(cfg.session.sources, vec![SessionSource::Brave]);

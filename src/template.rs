@@ -68,7 +68,19 @@ pub struct Vars {
 }
 
 fn ctx() -> Value {
-    json!([null, 22, null, null, null, "{{PROJECT}}", null, null, null, null, ["{{TOKEN}}", 1]])
+    json!([
+        null,
+        22,
+        null,
+        null,
+        null,
+        "{{PROJECT}}",
+        null,
+        null,
+        null,
+        null,
+        ["{{TOKEN}}", 1]
+    ])
 }
 
 fn prompt_doc() -> Value {
@@ -148,7 +160,8 @@ pub fn resolve(dir: &Path, mode: Mode, model: Model) -> Result<Template> {
     let path = dir.join(file_name(mode, model));
     if path.is_file() {
         let text = std::fs::read_to_string(&path)?;
-        return serde_json::from_str(&text).map_err(|e| Error::Config(format!("template {}: {e}", path.display())));
+        return serde_json::from_str(&text)
+            .map_err(|e| Error::Config(format!("template {}: {e}", path.display())));
     }
     builtin(mode, model).ok_or_else(|| Error::UnverifiedShape {
         rpc: mode.as_str().into(),
@@ -187,15 +200,25 @@ impl Template {
     pub fn render_source_path(&self, vars: &Vars) -> String {
         self.source_path
             .replace("{{PROJECT}}", &vars.project)
-            .replace("{{SOURCE_MEDIA}}", vars.source_media.as_deref().unwrap_or(""))
+            .replace(
+                "{{SOURCE_MEDIA}}",
+                vars.source_media.as_deref().unwrap_or(""),
+            )
     }
 }
 
 fn missing(name: &str) -> Error {
-    Error::InvalidInput(format!("template needs {name}, which this request does not have"))
+    Error::InvalidInput(format!(
+        "template needs {name}, which this request does not have"
+    ))
 }
 
-fn render_node(node: &Value, vars: &Vars, uuids: &mut HashMap<String, String>, current_ref: Option<&str>) -> Result<Value> {
+fn render_node(
+    node: &Value,
+    vars: &Vars,
+    uuids: &mut HashMap<String, String>,
+    current_ref: Option<&str>,
+) -> Result<Value> {
     match node {
         Value::String(s) if s.starts_with("{{") && s.ends_with("}}") => {
             let name = &s[2..s.len() - 2];
@@ -206,17 +229,43 @@ fn render_node(node: &Value, vars: &Vars, uuids: &mut HashMap<String, String>, c
                 "MODEL_KEY" => json!(vars.model_key),
                 "ASPECT" => json!(vars.aspect),
                 "DURATION" => json!(vars.duration.ok_or_else(|| missing("a duration"))?),
-                "SOURCE_WORKFLOW" => json!(vars.source_workflow.as_ref().ok_or_else(|| missing("a source clip"))?),
-                "SOURCE_MEDIA" => json!(vars.source_media.as_ref().ok_or_else(|| missing("a source clip"))?),
-                "START_MEDIA" => json!(vars.start_media.as_ref().ok_or_else(|| missing("a start frame"))?),
-                "CROP" => vars.crop.clone().ok_or_else(|| missing("a start frame crop"))?,
+                "SOURCE_WORKFLOW" => json!(
+                    vars.source_workflow
+                        .as_ref()
+                        .ok_or_else(|| missing("a source clip"))?
+                ),
+                "SOURCE_MEDIA" => json!(
+                    vars.source_media
+                        .as_ref()
+                        .ok_or_else(|| missing("a source clip"))?
+                ),
+                "START_MEDIA" => json!(
+                    vars.start_media
+                        .as_ref()
+                        .ok_or_else(|| missing("a start frame"))?
+                ),
+                "CROP" => vars
+                    .crop
+                    .clone()
+                    .ok_or_else(|| missing("a start frame crop"))?,
                 "REF" => json!(current_ref.ok_or_else(|| missing("a reference inside $each"))?),
                 n if n.starts_with("UUID") => {
-                    json!(uuids.entry(n.to_string()).or_insert_with(crate::payloads::client_id).clone())
+                    json!(
+                        uuids
+                            .entry(n.to_string())
+                            .or_insert_with(crate::payloads::client_id)
+                            .clone()
+                    )
                 }
                 n if n.starts_with("REF") => {
-                    let i: usize = n[3..].parse().map_err(|_| Error::Config(format!("bad placeholder {s}")))?;
-                    json!(vars.refs.get(i.wrapping_sub(1)).ok_or_else(|| missing(&format!("reference {i}")))?)
+                    let i: usize = n[3..]
+                        .parse()
+                        .map_err(|_| Error::Config(format!("bad placeholder {s}")))?;
+                    json!(
+                        vars.refs
+                            .get(i.wrapping_sub(1))
+                            .ok_or_else(|| missing(&format!("reference {i}")))?
+                    )
                 }
                 _ => return Err(Error::Config(format!("unknown placeholder {s}"))),
             };
@@ -226,14 +275,20 @@ fn render_node(node: &Value, vars: &Vars, uuids: &mut HashMap<String, String>, c
             if vars.refs.is_empty() {
                 return Ok(o.get("empty").cloned().unwrap_or(Value::Null));
             }
-            let item = o.get("item").ok_or_else(|| Error::Config("$each without item".into()))?;
+            let item = o
+                .get("item")
+                .ok_or_else(|| Error::Config("$each without item".into()))?;
             let mut out = Vec::new();
             for r in &vars.refs {
                 out.push(render_node(item, vars, uuids, Some(r))?);
             }
             Ok(Value::Array(out))
         }
-        Value::Array(a) => Ok(Value::Array(a.iter().map(|c| render_node(c, vars, uuids, current_ref)).collect::<Result<_>>()?)),
+        Value::Array(a) => Ok(Value::Array(
+            a.iter()
+                .map(|c| render_node(c, vars, uuids, current_ref))
+                .collect::<Result<_>>()?,
+        )),
         other => Ok(other.clone()),
     }
 }
@@ -263,13 +318,28 @@ pub fn templatize(payload: &Value, known: &KnownIds) -> (Value, TemplatizeReport
     collect_strings(payload, &mut strings);
     let prompt = strings
         .iter()
-        .filter(|s| !crate::wire::is_uuid(s) && !crate::wire::key_re().is_match(s) && s.len() < 4000 && s.contains(' '))
+        .filter(|s| {
+            !crate::wire::is_uuid(s)
+                && !crate::wire::key_re().is_match(s)
+                && s.len() < 4000
+                && s.contains(' ')
+        })
         .max_by_key(|s| s.len())
         .cloned();
-    let mut report = TemplatizeReport { prompt_found: prompt.is_some(), ..Default::default() };
+    let mut report = TemplatizeReport {
+        prompt_found: prompt.is_some(),
+        ..Default::default()
+    };
     let mut uuid_names: HashMap<String, String> = HashMap::new();
     let mut ref_names: HashMap<String, String> = HashMap::new();
-    let out = templ_node(payload, known, prompt.as_deref(), &mut uuid_names, &mut ref_names, &mut report);
+    let out = templ_node(
+        payload,
+        known,
+        prompt.as_deref(),
+        &mut uuid_names,
+        &mut ref_names,
+        &mut report,
+    );
     report.references = ref_names.len();
     (out, report)
 }
@@ -327,11 +397,17 @@ fn templ_node(
                 }
                 if known.image_media.contains(s) {
                     let n = refs.len() + 1;
-                    let name = refs.entry(s.clone()).or_insert_with(|| format!("{{{{REF{n}}}}}")).clone();
+                    let name = refs
+                        .entry(s.clone())
+                        .or_insert_with(|| format!("{{{{REF{n}}}}}"))
+                        .clone();
                     return json!(name);
                 }
                 let n = uuids.len() + 1;
-                let name = uuids.entry(s.clone()).or_insert_with(|| format!("{{{{UUID{n}}}}}")).clone();
+                let name = uuids
+                    .entry(s.clone())
+                    .or_insert_with(|| format!("{{{{UUID{n}}}}}"))
+                    .clone();
                 report.fresh_ids = uuids.len();
                 return json!(name);
             }
@@ -339,7 +415,12 @@ fn templ_node(
         }
         Value::Array(a) => {
             // The context's token slot: [<long string>, 1].
-            if a.len() == 2 && a[1] == json!(1) && a[0].as_str().is_some_and(|t| t.len() > 100 && !t.contains(' ')) {
+            if a.len() == 2
+                && a[1] == json!(1)
+                && a[0]
+                    .as_str()
+                    .is_some_and(|t| t.len() > 100 && !t.contains(' '))
+            {
                 report.token_found = true;
                 return json!(["{{TOKEN}}", 1]);
             }
@@ -359,7 +440,10 @@ fn templ_node(
                     && let Some(d) = c.as_array()
                     && d.len() == 1
                     && d[0].as_u64().is_some_and(|n| (3..=15).contains(&n))
-                    && a.iter().any(|x| x.as_str().is_some_and(|s| crate::wire::key_re().is_match(s)))
+                    && a.iter().any(|x| {
+                        x.as_str()
+                            .is_some_and(|s| crate::wire::key_re().is_match(s))
+                    })
                 {
                     report.duration_found = true;
                     out.push(json!(["{{DURATION}}"]));
@@ -476,23 +560,59 @@ mod tests {
     fn capture_roundtrip() {
         // A payload as Flow's app might send it.
         let token = "x".repeat(300);
-        let captured = json!([[[[null, "11111111-1111-1111-1111-111111111111"], [null, null, [[["make it night time please"]]]],
-            "macaron_cookie_edit_360p", 1, null,
-            [null, "22222222-2222-2222-2222-222222222222", null, null, "AAAAAAAA-0000-0000-0000-000000000001"], null, null,
-            [[null, "33333333-3333-3333-3333-333333333333"], [null, "44444444-4444-4444-4444-444444444444"]]]],
-            [null, 22, null, null, null, "55555555-5555-5555-5555-555555555555", null, null, null, null, [token, 1]],
-            ["AAAAAAAA-0000-0000-0000-000000000002", 1]]);
+        let captured = json!([
+            [[
+                [null, "11111111-1111-1111-1111-111111111111"],
+                [null, null, [[["make it night time please"]]]],
+                "macaron_cookie_edit_360p",
+                1,
+                null,
+                [
+                    null,
+                    "22222222-2222-2222-2222-222222222222",
+                    null,
+                    null,
+                    "AAAAAAAA-0000-0000-0000-000000000001"
+                ],
+                null,
+                null,
+                [
+                    [null, "33333333-3333-3333-3333-333333333333"],
+                    [null, "44444444-4444-4444-4444-444444444444"]
+                ]
+            ]],
+            [
+                null,
+                22,
+                null,
+                null,
+                null,
+                "55555555-5555-5555-5555-555555555555",
+                null,
+                null,
+                null,
+                null,
+                [token, 1]
+            ],
+            ["AAAAAAAA-0000-0000-0000-000000000002", 1]
+        ]);
         let known = KnownIds {
             project: "55555555-5555-5555-5555-555555555555".into(),
             video_workflows: vec!["11111111-1111-1111-1111-111111111111".into()],
             video_media: vec!["22222222-2222-2222-2222-222222222222".into()],
-            image_media: vec!["33333333-3333-3333-3333-333333333333".into(), "44444444-4444-4444-4444-444444444444".into()],
+            image_media: vec![
+                "33333333-3333-3333-3333-333333333333".into(),
+                "44444444-4444-4444-4444-444444444444".into(),
+            ],
         };
         let (tpl, report) = templatize(&captured, &known);
         assert!(report.prompt_found && report.token_found && report.aspect_found);
         assert!(report.source_workflow_found && report.source_media_found);
         assert_eq!(report.references, 2);
-        assert_eq!(tpl[0][0][8], json!({"$each": "REFS", "item": [null, "{{REF}}"], "empty": null}));
+        assert_eq!(
+            tpl[0][0][8],
+            json!({"$each": "REFS", "item": [null, "{{REF}}"], "empty": null})
+        );
         let t = Template {
             rpc: "jIps6".into(),
             action: "VIDEO_GENERATION".into(),
@@ -514,10 +634,46 @@ mod tests {
     #[test]
     fn capture_detects_duration() {
         let token = "y".repeat(200);
-        let captured = json!([[[[null, null, [[["a dog running on a beach"]]]], "macaron_cookie_t2v_6s_360p", 2, null,
-            [null, null, null, null, "AAAAAAAA-0000-0000-0000-000000000001", "AAAAAAAA-0000-0000-0000-000000000002"], null, null, [6]]],
-            [null, 22, null, null, null, "P1", null, null, null, null, [token, 1]], ["AAAAAAAA-0000-0000-0000-000000000003", 1]]);
-        let (tpl, report) = templatize(&captured, &KnownIds { project: "P1".into(), ..Default::default() });
+        let captured = json!([
+            [[
+                [null, null, [[["a dog running on a beach"]]]],
+                "macaron_cookie_t2v_6s_360p",
+                2,
+                null,
+                [
+                    null,
+                    null,
+                    null,
+                    null,
+                    "AAAAAAAA-0000-0000-0000-000000000001",
+                    "AAAAAAAA-0000-0000-0000-000000000002"
+                ],
+                null,
+                null,
+                [6]
+            ]],
+            [
+                null,
+                22,
+                null,
+                null,
+                null,
+                "P1",
+                null,
+                null,
+                null,
+                null,
+                [token, 1]
+            ],
+            ["AAAAAAAA-0000-0000-0000-000000000003", 1]
+        ]);
+        let (tpl, report) = templatize(
+            &captured,
+            &KnownIds {
+                project: "P1".into(),
+                ..Default::default()
+            },
+        );
         assert!(report.duration_found);
         assert_eq!(tpl[0][0][7], json!(["{{DURATION}}"]));
         assert_eq!(tpl[0][0][2], json!("{{ASPECT}}"));

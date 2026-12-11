@@ -62,7 +62,9 @@ pub struct ShellTokens {
 
 impl std::fmt::Debug for ShellTokens {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ShellTokens").field("bl", &self.bl).finish_non_exhaustive()
+        f.debug_struct("ShellTokens")
+            .field("bl", &self.bl)
+            .finish_non_exhaustive()
     }
 }
 
@@ -75,7 +77,11 @@ fn wiz_value(html: &str, key: &str) -> Option<String> {
 pub fn shell_tokens(html: &str) -> Option<ShellTokens> {
     let at = wiz_value(html, "SNlM0e").filter(|s| !s.is_empty())?;
     let bl = wiz_value(html, "cfb2h").filter(|b| b.starts_with("boq_") && b.len() < 120);
-    Some(ShellTokens { at: crate::redact::Secret::new(at), fsid: wiz_value(html, "FdrFJe"), bl })
+    Some(ShellTokens {
+        at: crate::redact::Secret::new(at),
+        fsid: wiz_value(html, "FdrFJe"),
+        bl,
+    })
 }
 
 /// The form body for one call: `f.req` wrapping `payload`, plus `at`.
@@ -88,31 +94,42 @@ pub fn build_body(rpcid: &str, payload: &Value, at: &str) -> String {
         Value::String("generic".into()),
     ])])]))
     .unwrap_or_default();
-    url::form_urlencoded::Serializer::new(String::new()).append_pair("f.req", &freq).append_pair("at", at).finish()
+    url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("f.req", &freq)
+        .append_pair("at", at)
+        .finish()
 }
 
 /// The query string for one call.
 pub fn build_query(rpcid: &str, source_path: &str, tokens: &ShellTokens, reqid: u32) -> String {
     let mut q = url::form_urlencoded::Serializer::new(String::new());
-    q.append_pair("rpcids", rpcid).append_pair("source-path", source_path);
+    q.append_pair("rpcids", rpcid)
+        .append_pair("source-path", source_path);
     if let Some(bl) = &tokens.bl {
         q.append_pair("bl", bl);
     }
     if let Some(sid) = &tokens.fsid {
         q.append_pair("f.sid", sid);
     }
-    q.append_pair("hl", "en").append_pair("_reqid", &reqid.to_string()).append_pair("rt", "c");
+    q.append_pair("hl", "en")
+        .append_pair("_reqid", &reqid.to_string())
+        .append_pair("rt", "c");
     q.finish()
 }
 
 /// Decode an `f.req` form field back into `(rpcid, payload)` pairs (for captures and tests).
 pub fn decode_freq(freq: &str) -> Vec<(String, Value)> {
-    let Ok(outer) = serde_json::from_str::<Value>(freq) else { return vec![] };
+    let Ok(outer) = serde_json::from_str::<Value>(freq) else {
+        return vec![];
+    };
     let mut out = Vec::new();
     for group in outer.as_array().into_iter().flatten() {
         for call in group.as_array().into_iter().flatten() {
             let rpcid = call.get(0).and_then(Value::as_str);
-            let inner = call.get(1).and_then(Value::as_str).and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let inner = call
+                .get(1)
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
             if let (Some(r), Some(p)) = (rpcid, inner) {
                 out.push((r.to_string(), p));
             }
@@ -139,7 +156,9 @@ fn wrb_rows(text: &str) -> Vec<Vec<Value>> {
             continue;
         }
         let mut de = serde_json::Deserializer::from_str(line).into_iter::<Value>();
-        let Some(Ok(Value::Array(items))) = de.next() else { continue };
+        let Some(Ok(Value::Array(items))) = de.next() else {
+            continue;
+        };
         for item in items {
             if let Value::Array(row) = item
                 && row.len() >= 3
@@ -159,7 +178,9 @@ pub fn parse_frames(text: &str) -> Vec<(String, Value)> {
         .into_iter()
         .filter_map(|row| {
             let rpcid = row[1].as_str()?.to_string();
-            let payload = row[2].as_str().map(|s| serde_json::from_str(s).unwrap_or(Value::Null))?;
+            let payload = row[2]
+                .as_str()
+                .map(|s| serde_json::from_str(s).unwrap_or(Value::Null))?;
             Some((rpcid, payload))
         })
         .collect()
@@ -167,7 +188,10 @@ pub fn parse_frames(text: &str) -> Vec<(String, Value)> {
 
 /// The first payload for `rpcid`, if any.
 pub fn frame_for(text: &str, rpcid: &str) -> Option<Value> {
-    parse_frames(text).into_iter().find(|(r, p)| r == rpcid && !p.is_null()).map(|(_, p)| p)
+    parse_frames(text)
+        .into_iter()
+        .find(|(r, p)| r == rpcid && !p.is_null())
+        .map(|(_, p)| p)
 }
 
 /// An error frame.
@@ -202,14 +226,20 @@ pub fn rpc_errors(text: &str) -> Vec<RpcError> {
                 strings(details, &mut reasons);
             }
             reasons.retain(|r| !r.starts_with("type.googleapis.com/"));
-            Some(RpcError { rpcid: row[1].as_str()?.to_string(), code, reasons })
+            Some(RpcError {
+                rpcid: row[1].as_str()?.to_string(),
+                code,
+                reasons,
+            })
         })
         .collect()
 }
 
 fn uuid_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$").expect("static regex"))
+    R.get_or_init(|| {
+        Regex::new(r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$").expect("static regex")
+    })
 }
 
 /// Whether `s` is a Flow id (a UUID).
@@ -268,7 +298,9 @@ impl Record {
     pub fn is_video(&self) -> bool {
         self.has_media_info
             || self.model_key.as_deref().is_some_and(|k| {
-                ["veo_", "omni_", "models/omni_", "macaron_cookie_", "abra_"].iter().any(|p| k.starts_with(p))
+                ["veo_", "omni_", "models/omni_", "macaron_cookie_", "abra_"]
+                    .iter()
+                    .any(|p| k.starts_with(p))
             })
     }
 }
@@ -319,7 +351,9 @@ pub fn decode_record(node: &[Value]) -> Record {
 /// A model key (`macaron_cookie_edit_360p`, `veo_3_1_i2v_lite`, ...).
 pub fn key_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"^(models/)?(veo|omni|macaron|abra)_[a-z0-9_]+$").expect("static regex"))
+    R.get_or_init(|| {
+        Regex::new(r"^(models/)?(veo|omni|macaron|abra)_[a-z0-9_]+$").expect("static regex")
+    })
 }
 
 /// Every record (three UUIDs plus a DETAILS list) anywhere under `node`.
@@ -344,7 +378,11 @@ pub fn find_records(node: &Value) -> Vec<Record> {
 pub fn find_record_by_id(node: &Value, id: &str) -> Option<Record> {
     match node {
         Value::Array(a) => {
-            if a.len() > 5 && a[0].as_str() == Some(id) && a[5].is_array() && record_shaped(a, false) {
+            if a.len() > 5
+                && a[0].as_str() == Some(id)
+                && a[5].is_array()
+                && record_shaped(a, false)
+            {
                 return Some(decode_record(a));
             }
             a.iter().find_map(|c| find_record_by_id(c, id))
@@ -355,16 +393,21 @@ pub fn find_record_by_id(node: &Value, id: &str) -> Option<Record> {
 
 /// The record for `id` in `rpcid`'s frames of a reply.
 pub fn record_in_reply(text: &str, rpcid: &str, id: &str) -> Option<Record> {
-    parse_frames(text).iter().filter(|(r, _)| r == rpcid).find_map(|(_, p)| find_record_by_id(p, id))
+    parse_frames(text)
+        .iter()
+        .filter(|(r, _)| r == rpcid)
+        .find_map(|(_, p)| find_record_by_id(p, id))
 }
 
 /// The first record in a submit reply.
 pub fn submitted_record(text: &str, rpcid: &str) -> Result<Record> {
-    let payload = frame_for(text, rpcid).ok_or_else(|| Error::WireFormat(format!("{rpcid}: no reply frame")))?;
-    find_records(&payload)
-        .into_iter()
-        .next()
-        .ok_or_else(|| Error::WireFormat(format!("{rpcid}: no generation record in the reply; check the project before resending")))
+    let payload = frame_for(text, rpcid)
+        .ok_or_else(|| Error::WireFormat(format!("{rpcid}: no reply frame")))?;
+    find_records(&payload).into_iter().next().ok_or_else(|| {
+        Error::WireFormat(format!(
+            "{rpcid}: no generation record in the reply; check the project before resending"
+        ))
+    })
 }
 
 /// The original mp4 URL in an `as29s` reply: an https URL whose path is `/video/<id>`.
@@ -390,15 +433,25 @@ pub fn original_video_url(text: &str, id: &str) -> Option<String> {
 
 /// Hosts a Flow media URL may point to. Downloads go nowhere else.
 pub fn is_allowed_media_host(u: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(u) else { return false };
+    let Ok(parsed) = url::Url::parse(u) else {
+        return false;
+    };
     if parsed.scheme() != "https" {
         return false;
     }
-    let Some(host) = parsed.host_str() else { return false };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
     let host = host.to_ascii_lowercase();
-    ["flow-content.google", "googleusercontent.com", "googleapis.com", "google.com", "labs.google"]
-        .iter()
-        .any(|s| host == *s || host.ends_with(&format!(".{s}")))
+    [
+        "flow-content.google",
+        "googleusercontent.com",
+        "googleapis.com",
+        "google.com",
+        "labs.google",
+    ]
+    .iter()
+    .any(|s| host == *s || host.ends_with(&format!(".{s}")))
 }
 
 /// How a billed submit's reply reads.
@@ -407,46 +460,88 @@ pub enum SubmitOutcome {
     /// HTTP 200 with a payload frame for the RPC.
     Accepted,
     /// Refused before acceptance; nothing was billed (unusual activity, a named refusal).
-    Refused { code: Option<i64>, reasons: Vec<String> },
+    Refused {
+        code: Option<i64>,
+        reasons: Vec<String>,
+    },
     /// Anything else after the send: Flow may have accepted it.
     Indeterminate { cause: String },
 }
 
 /// Classify a submit reply (`status` is the HTTP status).
 pub fn classify_submit(rpcid: &str, http_status: u16, text: &str) -> Result<SubmitOutcome> {
-    let errors: Vec<RpcError> = rpc_errors(text).into_iter().filter(|e| e.rpcid == rpcid).collect();
-    if let Some(e) = errors.iter().find(|e| e.reasons.iter().any(|r| SAFETY_REASONS.contains(&r.as_str()))) {
-        return Err(Error::PolicyRefusal(format!("{} (code {:?})", e.reasons.join(", "), e.code)));
+    let errors: Vec<RpcError> = rpc_errors(text)
+        .into_iter()
+        .filter(|e| e.rpcid == rpcid)
+        .collect();
+    if let Some(e) = errors.iter().find(|e| {
+        e.reasons
+            .iter()
+            .any(|r| SAFETY_REASONS.contains(&r.as_str()))
+    }) {
+        return Err(Error::PolicyRefusal(format!(
+            "{} (code {:?})",
+            e.reasons.join(", "),
+            e.code
+        )));
     }
     if http_status == 429 {
-        return Err(Error::RateLimited { detail: format!("{rpcid}: HTTP 429"), retry_after_s: 60 });
+        return Err(Error::RateLimited {
+            detail: format!("{rpcid}: HTTP 429"),
+            retry_after_s: 60,
+        });
     }
     if http_status == 401 {
         return Err(Error::SessionExpired(format!("{rpcid}: HTTP 401")));
     }
     if http_status != 200 {
-        return Ok(SubmitOutcome::Indeterminate { cause: format!("HTTP {http_status}") });
+        return Ok(SubmitOutcome::Indeterminate {
+            cause: format!("HTTP {http_status}"),
+        });
     }
     if let Some(e) = errors.first() {
-        let has_record = parse_frames(text).iter().any(|(_, p)| !find_records(p).is_empty());
+        let has_record = parse_frames(text)
+            .iter()
+            .any(|(_, p)| !find_records(p).is_empty());
         if e.reasons.iter().any(|r| r == INSUFFICIENT_CREDITS) {
-            return Err(Error::InsufficientCredits { needed: None, balance: None });
+            return Err(Error::InsufficientCredits {
+                needed: None,
+                balance: None,
+            });
         }
         if e.reasons.iter().any(|r| r == UNUSUAL_ACTIVITY) && !has_record {
-            return Err(Error::Captcha { detail: format!("{rpcid} refused: {UNUSUAL_ACTIVITY}"), charged: crate::error::Charged::No });
+            return Err(Error::Captcha {
+                detail: format!("{rpcid} refused: {UNUSUAL_ACTIVITY}"),
+                charged: crate::error::Charged::No,
+            });
         }
         if e.code == Some(code::RESOURCE_EXHAUSTED) && !has_record {
-            return Err(Error::RateLimited { detail: format!("{rpcid}: RPC status 8"), retry_after_s: 60 });
+            return Err(Error::RateLimited {
+                detail: format!("{rpcid}: RPC status 8"),
+                retry_after_s: 60,
+            });
         }
-        if matches!(e.code, Some(code::INVALID_ARGUMENT) | Some(code::NOT_FOUND) | Some(code::PERMISSION_DENIED) | Some(code::UNAUTHENTICATED))
-            && !has_record
+        if matches!(
+            e.code,
+            Some(code::INVALID_ARGUMENT)
+                | Some(code::NOT_FOUND)
+                | Some(code::PERMISSION_DENIED)
+                | Some(code::UNAUTHENTICATED)
+        ) && !has_record
         {
-            return Ok(SubmitOutcome::Refused { code: e.code, reasons: e.reasons.clone() });
+            return Ok(SubmitOutcome::Refused {
+                code: e.code,
+                reasons: e.reasons.clone(),
+            });
         }
-        return Ok(SubmitOutcome::Indeterminate { cause: format!("rpc error {:?} {:?}", e.code, e.reasons) });
+        return Ok(SubmitOutcome::Indeterminate {
+            cause: format!("rpc error {:?} {:?}", e.code, e.reasons),
+        });
     }
     if frame_for(text, rpcid).is_none() {
-        return Ok(SubmitOutcome::Indeterminate { cause: "no reply frame".into() });
+        return Ok(SubmitOutcome::Indeterminate {
+            cause: "no reply frame".into(),
+        });
     }
     Ok(SubmitOutcome::Accepted)
 }
@@ -461,7 +556,15 @@ mod tests {
     const MID: &str = "99999999-8888-7777-6666-555555555555";
 
     fn reply(rpcid: &str, payload: &Value) -> String {
-        let row = json!([["wrb.fr", rpcid, payload.to_string(), null, null, null, "generic"]]);
+        let row = json!([[
+            "wrb.fr",
+            rpcid,
+            payload.to_string(),
+            null,
+            null,
+            null,
+            "generic"
+        ]]);
         format!(")]}}'\n\n{}\n{}\n", row.to_string().len(), row)
     }
 
@@ -472,7 +575,26 @@ mod tests {
         details[6] = json!([null, [[null, null, null, "macaron_cookie_edit_360p", 1]]]);
         details[8] = json!([status]);
         details[13] = json!(123456);
-        json!([WF, PID, MID, null, null, details, null, [[null, null, null, null, null, null, null, null, "https://flow-content.google/video/x"]]])
+        json!([
+            WF,
+            PID,
+            MID,
+            null,
+            null,
+            details,
+            null,
+            [[
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                "https://flow-content.google/video/x"
+            ]]
+        ])
     }
 
     #[test]
@@ -507,7 +629,14 @@ mod tests {
         assert_eq!(frame_for(&ok, "nzlxg").unwrap()[0], 50);
         let err = ")]}'\n[[\"wrb.fr\",\"ogiZ0b\",null,null,null,[7,null,[[\"type.googleapis.com/google.rpc.ErrorInfo\",[\"PUBLIC_ERROR_UNUSUAL_ACTIVITY\"]]]],\"generic\"]]\n";
         let errs = rpc_errors(err);
-        assert_eq!(errs, vec![RpcError { rpcid: "ogiZ0b".into(), code: Some(7), reasons: vec![UNUSUAL_ACTIVITY.into()] }]);
+        assert_eq!(
+            errs,
+            vec![RpcError {
+                rpcid: "ogiZ0b".into(),
+                code: Some(7),
+                reasons: vec![UNUSUAL_ACTIVITY.into()]
+            }]
+        );
         assert!(parse_frames(err).is_empty());
         assert!(parse_frames("<html>login</html>").is_empty());
     }
@@ -523,7 +652,11 @@ mod tests {
         assert_eq!(r.aspect_slot, Some(1));
         assert_eq!(r.prompt.as_deref(), Some("a cat"));
         assert!(r.is_video());
-        let sub = submitted_record(&reply("jIps6", &json!([null, 5, [[]], [[record(6)]]])), "jIps6").unwrap();
+        let sub = submitted_record(
+            &reply("jIps6", &json!([null, 5, [[]], [[record(6)]]])),
+            "jIps6",
+        )
+        .unwrap();
         assert!(sub.is_running());
     }
 
@@ -551,7 +684,13 @@ mod tests {
     #[test]
     fn as29s_video_url() {
         let url = format!("https://flow-content.google/video/{WF}?Expires=1&KeyName=k&Signature=s");
-        let text = reply("as29s", &json!([[WF, PID, MID, null, null, [], null, [[url]]], "https://flow-content.google/image/x"]));
+        let text = reply(
+            "as29s",
+            &json!([
+                [WF, PID, MID, null, null, [], null, [[url]]],
+                "https://flow-content.google/image/x"
+            ]),
+        );
         assert_eq!(original_video_url(&text, WF).as_deref(), Some(url.as_str()));
         assert!(is_allowed_media_host(&url));
         assert!(!is_allowed_media_host("https://evil.example/video/x"));
@@ -561,17 +700,38 @@ mod tests {
     #[test]
     fn classify() {
         let ok = reply("jIps6", &json!([null, 5, [[]], [[record(6)]]]));
-        assert_eq!(classify_submit("jIps6", 200, &ok).unwrap(), SubmitOutcome::Accepted);
+        assert_eq!(
+            classify_submit("jIps6", 200, &ok).unwrap(),
+            SubmitOutcome::Accepted
+        );
         let waf = ")]}'\n[[\"wrb.fr\",\"jIps6\",null,null,null,[7,null,[[\"t\",[\"PUBLIC_ERROR_UNUSUAL_ACTIVITY\"]]]],\"generic\"]]\n";
-        assert!(matches!(classify_submit("jIps6", 200, waf), Err(Error::Captcha { .. })));
+        assert!(matches!(
+            classify_submit("jIps6", 200, waf),
+            Err(Error::Captcha { .. })
+        ));
         let bad = ")]}'\n[[\"wrb.fr\",\"jIps6\",null,null,null,[3],\"generic\"]]\n";
-        assert!(matches!(classify_submit("jIps6", 200, bad).unwrap(), SubmitOutcome::Refused { code: Some(3), .. }));
+        assert!(matches!(
+            classify_submit("jIps6", 200, bad).unwrap(),
+            SubmitOutcome::Refused { code: Some(3), .. }
+        ));
         let unsafe_ = ")]}'\n[[\"wrb.fr\",\"jIps6\",null,null,null,[3,null,[[\"t\",[\"PUBLIC_ERROR_UNSAFE_GENERATION\"]]]],\"generic\"]]\n";
-        assert!(matches!(classify_submit("jIps6", 200, unsafe_), Err(Error::PolicyRefusal(_))));
-        assert!(matches!(classify_submit("jIps6", 502, "").unwrap(), SubmitOutcome::Indeterminate { .. }));
-        assert!(matches!(classify_submit("jIps6", 200, "garbage").unwrap(), SubmitOutcome::Indeterminate { .. }));
+        assert!(matches!(
+            classify_submit("jIps6", 200, unsafe_),
+            Err(Error::PolicyRefusal(_))
+        ));
+        assert!(matches!(
+            classify_submit("jIps6", 502, "").unwrap(),
+            SubmitOutcome::Indeterminate { .. }
+        ));
+        assert!(matches!(
+            classify_submit("jIps6", 200, "garbage").unwrap(),
+            SubmitOutcome::Indeterminate { .. }
+        ));
         let credits = ")]}'\n[[\"wrb.fr\",\"jIps6\",null,null,null,[8,null,[[\"t\",[\"PUBLIC_ERROR_INSUFFICIENT_CREDITS\"]]]],\"generic\"]]\n";
-        assert!(matches!(classify_submit("jIps6", 200, credits), Err(Error::InsufficientCredits { .. })));
+        assert!(matches!(
+            classify_submit("jIps6", 200, credits),
+            Err(Error::InsufficientCredits { .. })
+        ));
     }
 
     #[test]
