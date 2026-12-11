@@ -201,6 +201,225 @@ pub async fn upload_video(page: &Page, project_id: &str, path: &Path) -> Result<
     result
 }
 
+/// What the automated capture puts in Flow's prompt bar.
+#[derive(Debug, Clone)]
+pub struct EditSetup<'a> {
+    /// Title Flow shows for the uploaded clip (the file name without its extension).
+    pub clip_title: &'a str,
+    /// Titles of the reference images (an uploaded image keeps its file name).
+    pub ref_titles: &'a [String],
+    pub prompt: &'a str,
+    /// 9:16 (true) or 16:9.
+    pub portrait: bool,
+}
+
+/// The desktop viewport the automated steps run in (Flow's mobile layout differs).
+pub const DESKTOP_VIEWPORT: (u32, u32) = (1300, 950);
+
+/// Shared page helpers for the automated steps. Selectors use classes, roles and Material
+/// icon names, never visible labels (the account's UI language varies).
+const HELPERS_JS: &str = r#"
+const ftIcon = (el, name) => [...el.querySelectorAll('mat-icon, i')].some(i => i.textContent.trim() === name);
+const ftVisible = el => !!el && el.offsetParent !== null;
+const ftClickable = el => el.closest('button, [role=button], [role=tab], [role=radio], [role=option], mat-button-toggle') || el;
+const ftOverlay = () => document.querySelector('.cdk-overlay-container');
+"#;
+
+fn js(body: &str) -> String {
+    format!("(async () => {{ {HELPERS_JS}\n{body}\n}})()")
+}
+
+/// Close the agent side panel and switch the prompt bar's agent off, so the bar sends
+/// generation requests directly with explicit settings.
+const AGENT_OFF_JS: &str = r#"
+const close = [...document.querySelectorAll('button')].find(b => ftVisible(b) && ftIcon(b, 'right_panel_close'));
+if (close) { close.click(); await new Promise(r => setTimeout(r, 800)); }
+const sw = [...document.querySelectorAll('button.switch[aria-pressed]')].find(b => ftVisible(b) && (ftIcon(b, 'spark') || ftIcon(b, 'spark_off')));
+if (!sw) return 'no_switch';
+if (sw.getAttribute('aria-pressed') === 'true') { sw.click(); await new Promise(r => setTimeout(r, 800)); }
+return document.querySelector('flow-prompt-box button.settings-trigger-button') ? 'ok' : 'no_settings';
+"#;
+
+/// Open the settings popover and pick video, ingredients, the aspect and 360p.
+fn settings_js(portrait: bool) -> String {
+    let crop = if portrait { "crop_9_16" } else { "crop_16_9" };
+    js(&format!(
+        r#"
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const trigger = [...document.querySelectorAll('flow-prompt-box button.settings-trigger-button')].find(ftVisible);
+if (!trigger) return 'no_trigger';
+trigger.click();
+await sleep(900);
+const pickIcon = async (name) => {{
+  const el = [...ftOverlay().querySelectorAll('mat-icon')].find(i => ftVisible(i) && i.textContent.trim() === name);
+  if (!el) return false;
+  ftClickable(el).click();
+  await sleep(500);
+  return true;
+}};
+if (!await pickIcon('videocam')) return 'no_video_tab';
+await pickIcon('chrome_extension');
+if (!await pickIcon('{crop}')) return 'no_aspect';
+const res = [...ftOverlay().querySelectorAll('*')].find(e => e.children.length === 0 && ftVisible(e) && e.textContent.trim() === '360p');
+if (!res) return 'no_360p';
+ftClickable(res).click();
+await sleep(500);
+return 'ok';
+"#
+    ))
+}
+
+/// Add one project item (by its title) to the prompt through the bar's add menu.
+fn add_item_js(title: &str) -> String {
+    let t = serde_json::to_string(title).unwrap_or_else(|_| "\"\"".into());
+    js(&format!(
+        r#"
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const chips = () => document.querySelectorAll('flow-prompt-box button.chip-container').length;
+const before = chips();
+const trigger = [...document.querySelectorAll('flow-prompt-box button.add-menu-trigger')].find(ftVisible);
+if (!trigger) return 'no_add_trigger';
+trigger.click();
+await sleep(1200);
+const want = {t};
+const item = [...ftOverlay().querySelectorAll('button[role=option].asset-item')]
+  .find(b => {{ const tt = b.querySelector('.asset-title'); return tt && tt.textContent.trim() === want; }});
+if (!item) return 'missing';
+item.click();
+// Activating an item adds it at once; a picker that shows a detail pane instead needs its
+// add button.
+for (let i = 0; i < 40; i++) {{
+  await sleep(250);
+  if (chips() > before) return 'ok';
+  const add = [...ftOverlay().querySelectorAll('button.detail-add-to-prompt-btn')].find(b => ftVisible(b) && !b.disabled);
+  if (add) {{ add.click(); await sleep(900); return chips() > before ? 'ok' : 'not_added'; }}
+}}
+return 'not_added';
+"#
+    ))
+}
+
+const CLEAR_DRAFT_JS: &str = r#"
+const clear = [...document.querySelectorAll('flow-prompt-box button.clear-button')].find(ftVisible);
+if (clear) { clear.click(); await new Promise(r => setTimeout(r, 800)); }
+return document.querySelectorAll('flow-prompt-box button.chip-container').length === 0 ? 'ok' : 'draft_kept';
+"#;
+
+const FOCUS_PROMPT_JS: &str = r#"
+const pm = [...document.querySelectorAll('.ProseMirror')].find(ftVisible);
+if (!pm) return 'no_prompt';
+pm.focus();
+return 'ok';
+"#;
+
+/// Click the prompt bar's generate button.
+pub const CLICK_GENERATE_JS: &str = r#"(() => {
+  const b = [...document.querySelectorAll('flow-prompt-box button.generate-icon-button')].find(b => b.offsetParent !== null && !b.disabled);
+  if (!b) return 'no_generate';
+  b.click();
+  return 'ok';
+})()"#;
+
+async fn step(page: &Page, script: &str, what: &str) -> Result<()> {
+    let v = page.eval_timeout(script, Duration::from_secs(60)).await?;
+    match v.as_str() {
+        Some("ok") => Ok(()),
+        other => Err(Error::Ui(format!(
+            "{what}: Flow's page did not match ({})",
+            other.unwrap_or("?")
+        ))),
+    }
+}
+
+/// Prepare an Omni edit in Flow's prompt bar exactly as a person would: agent off, video,
+/// ingredients, aspect, 360p, the clip and the reference images, the prompt. Stops before
+/// Generate. The page must be on the project.
+pub async fn prepare_edit(page: &Page, setup: &EditSetup<'_>) -> Result<()> {
+    let (w, h) = DESKTOP_VIEWPORT;
+    page.call(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": w, "height": h, "deviceScaleFactor": 1, "mobile": false }),
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    step(page, &js(AGENT_OFF_JS), "switching Flow's agent off").await?;
+    step(page, &js(CLEAR_DRAFT_JS), "clearing the prompt draft").await?;
+    step(
+        page,
+        &settings_js(setup.portrait),
+        "picking video, 360p and the aspect",
+    )
+    .await?;
+    press_escape(page).await?;
+    let titles =
+        std::iter::once(setup.clip_title).chain(setup.ref_titles.iter().map(String::as_str));
+    for title in titles {
+        // A clip that is still processing is not listed yet: retry for a while.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+        loop {
+            let v = page
+                .eval_timeout(&add_item_js(title), Duration::from_secs(60))
+                .await?;
+            match v.as_str() {
+                Some("ok") => break,
+                Some("missing") if tokio::time::Instant::now() < deadline => {
+                    press_escape(page).await?;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+                other => {
+                    return Err(Error::Ui(format!(
+                        "adding {title:?} to the prompt: {}",
+                        other.unwrap_or("?")
+                    )));
+                }
+            }
+        }
+        tracing::debug!(title, "added to the prompt");
+    }
+    step(page, &js(FOCUS_PROMPT_JS), "focusing the prompt").await?;
+    page.call("Input.insertText", json!({ "text": setup.prompt }))
+        .await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    Ok(())
+}
+
+/// Save a PNG of the page (for diagnosing a UI step that did not match).
+pub async fn screenshot(page: &Page, path: &Path) -> Result<()> {
+    let shot = page
+        .call("Page.captureScreenshot", json!({ "format": "png" }))
+        .await?;
+    let data = shot
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::Browser("captureScreenshot returned no data".into()))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|_| Error::Browser("captureScreenshot returned bad base64".into()))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+async fn press_escape(page: &Page) -> Result<()> {
+    for kind in ["keyDown", "keyUp"] {
+        page.call(
+            "Input.dispatchKeyEvent",
+            json!({ "type": kind, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27 }),
+        )
+        .await?;
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    Ok(())
+}
+
+/// Token-bearing requests known to be free (uploads, Nano Banana images).
+const FREE_TOKENED: [&str; 2] = [
+    crate::payloads::rpc::UPLOAD_IMAGE,
+    crate::payloads::rpc::IMAGE,
+];
+
 /// One request Flow's app tried to send while capturing.
 #[derive(Debug, Clone)]
 pub struct CapturedCall {
@@ -217,6 +436,7 @@ pub async fn capture_billed(
     abort: bool,
     timeout: Duration,
     billed: &[&str],
+    trigger: Option<&str>,
 ) -> Result<CapturedCall> {
     let mut events = page.cdp().events();
     page.call(
@@ -224,6 +444,18 @@ pub async fn capture_billed(
         json!({ "patterns": [{ "urlPattern": "*batchexecute*", "requestStage": "Request" }] }),
     )
     .await?;
+    if let Some(script) = trigger {
+        let clicked = page.eval(script).await;
+        if !matches!(clicked.as_ref().map(|v| v.as_str()), Ok(Some("ok"))) {
+            let _ = page.call("Fetch.disable", json!({})).await;
+            return Err(Error::Ui(format!(
+                "Flow's generate button did not respond ({})",
+                clicked
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|e| e.to_string())
+            )));
+        }
+    }
     let deadline = tokio::time::Instant::now() + timeout;
     let out = loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -271,8 +503,13 @@ pub async fn capture_billed(
                 .find(|(k, _)| k == "source-path")
                 .map(|(_, v)| v.into_owned())
         });
+        // Any other request that carries a reCAPTCHA token is a submit flowtap does not know
+        // to be free: it is held like a billed one, never let through unseen.
+        let tokened = crate::wire::carries_token(&body);
         let hit = calls.into_iter().find(|(r, _)| {
-            billed.contains(&r.as_str()) || (billed.contains(&url_rpc.as_str()) && url_rpc == *r)
+            billed.contains(&r.as_str())
+                || (billed.contains(&url_rpc.as_str()) && url_rpc == *r)
+                || (tokened && !FREE_TOKENED.contains(&r.as_str()))
         });
         match hit {
             Some((rpcid, payload)) => {

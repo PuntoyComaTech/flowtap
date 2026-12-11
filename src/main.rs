@@ -152,13 +152,26 @@ enum Cmd {
         #[arg(long, default_value_t = 20)]
         limit: u32,
     },
-    /// Learn a submit shape from your own request in Flow's UI (visible window).
+    /// Learn a submit shape from a request in Flow's UI: your own in a visible window, or
+    /// with --auto an Omni edit flowtap prepares itself (always cancelled, nothing spent).
     Capture {
         #[arg(long)]
         project: String,
-        /// Let the request through (Flow bills it) instead of cancelling it.
-        #[arg(long)]
+        /// Let the request through (Flow bills it) instead of cancelling it (manual mode only).
+        #[arg(long, conflicts_with = "auto")]
         let_through: bool,
+        /// Prepare and submit the edit in Flow's UI automatically (headless), then cancel it.
+        #[arg(long, requires_all = ["clip", "prompt"])]
+        auto: bool,
+        /// --auto: the clip to edit (mp4, 3-15 s).
+        #[arg(long)]
+        clip: Option<PathBuf>,
+        /// --auto: reference image; repeat for several (up to 5).
+        #[arg(long = "ref")]
+        references: Vec<PathBuf>,
+        /// --auto: the edit prompt.
+        #[arg(long, short)]
+        prompt: Option<String>,
         #[arg(long, default_value_t = 900)]
         timeout_s: u64,
     },
@@ -552,14 +565,30 @@ async fn dispatch(flow: &Flow, j: bool, cmd: Cmd) -> flowtap::Result<()> {
         Cmd::Capture {
             project,
             let_through,
+            auto,
+            clip,
+            references,
+            prompt,
             timeout_s,
         } => {
-            print(
-                j,
-                &flow
-                    .capture(&project, !let_through, Duration::from_secs(timeout_s))
-                    .await?,
-            );
+            let timeout = Duration::from_secs(timeout_s);
+            let result = match (auto, clip, prompt) {
+                (true, Some(clip), Some(prompt)) => {
+                    let spec = flowtap::capture::AutoEdit {
+                        clip,
+                        references,
+                        prompt,
+                    };
+                    flow.capture_edit_auto(&project, &spec, timeout).await?
+                }
+                (true, _, _) => {
+                    return Err(Error::InvalidInput(
+                        "--auto needs --clip and --prompt".into(),
+                    ));
+                }
+                _ => flow.capture(&project, !let_through, timeout).await?,
+            };
+            print(j, &result);
         }
         Cmd::RawRead {
             rpc,

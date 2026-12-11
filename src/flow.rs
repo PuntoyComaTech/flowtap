@@ -1329,6 +1329,16 @@ impl Flow {
                 }
             };
             self.ledger.event(&job.id, "source", Some(&media))?;
+            // The span Flow's edit request carries: the length Flow lists for the clip, else
+            // the local file's own.
+            let listed = self.source_length(project, &wf).await.ok().flatten();
+            let local = match src {
+                Input::File { path, .. } => {
+                    crate::mp4::read_file(path)?.map(|i| split_seconds(i.duration_s))
+                }
+                Input::Media(_) => None,
+            };
+            vars.source_length = listed.or(local);
             vars.source_media = Some(media);
             vars.source_workflow = Some(wf);
         }
@@ -1612,6 +1622,26 @@ impl Flow {
         }
         tokio::fs::rename(&tmp, out).await?;
         Ok(out.to_path_buf())
+    }
+
+    /// The length Flow lists for a video record, `(seconds, nanos)` (free read).
+    ///
+    /// # Errors
+    /// Read errors from Flow.
+    pub async fn source_length(
+        &self,
+        project: &str,
+        workflow_id: &str,
+    ) -> Result<Option<(u64, u32)>> {
+        check_uuid(project, "project id")?;
+        let (frame, _) = self
+            .read(
+                rpc::PROJECT_CONTENTS,
+                payloads::project_contents(project),
+                &format!("/project/{project}"),
+            )
+            .await?;
+        Ok(wire::video_length(&frame, workflow_id))
     }
 
     /// Look a media id up in a project; the current version of the item.
@@ -2153,6 +2183,15 @@ fn after_send(e: Error) -> Error {
     }
 }
 
+/// Seconds as Flow's `[seconds, nanos]` pair, rounded to the millisecond (6.1 s -> (6, 100000000)).
+fn split_seconds(secs: f64) -> (u64, u32) {
+    let ms = (secs.max(0.0) * 1000.0).round() as u64;
+    (
+        ms / 1000,
+        u32::try_from((ms % 1000) * 1_000_000).unwrap_or(0),
+    )
+}
+
 fn seconds_since(rfc3339: &str) -> i64 {
     time::OffsetDateTime::parse(rfc3339, &time::format_description::well_known::Rfc3339)
         .map(|t| (time::OffsetDateTime::now_utc() - t).whole_seconds())
@@ -2355,6 +2394,13 @@ mod tests {
             charged: Charged::Maybe,
         });
         assert_eq!(timeout.next_action(), crate::error::NextAction::Reconcile);
+    }
+
+    #[test]
+    fn seconds_split_like_flow() {
+        assert_eq!(split_seconds(6.1), (6, 100_000_000));
+        assert_eq!(split_seconds(6.099_999), (6, 100_000_000));
+        assert_eq!(split_seconds(10.0), (10, 0));
     }
 
     #[test]

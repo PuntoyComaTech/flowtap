@@ -11,7 +11,9 @@
 //!
 //! Placeholders are JSON strings: `{{PROJECT}}`, `{{TOKEN}}`, `{{PROMPT}}`, `{{MODEL_KEY}}`,
 //! `{{ASPECT}}` (int), `{{DURATION}}` (int), `{{SOURCE_WORKFLOW}}`, `{{SOURCE_MEDIA}}`,
-//! `{{START_MEDIA}}`, `{{CROP}}` (array), `{{UUID1}}`..`{{UUID9}}` (fresh upper-case ids, the
+//! `{{START_MEDIA}}`, `{{CROP}}` (array), `{{SOURCE_END_FRAME}}` (int, the source clip's last
+//! frame at 30 fps), `{{SOURCE_LENGTH}}` (`[seconds, nanos]` of the source clip),
+//! `{{UUID1}}`..`{{UUID9}}` (fresh upper-case ids, the
 //! same within one render), `{{REF1}}`..`{{REF9}}`, and a list node
 //! `{"$each": "REFS", "item": <node using {{REF}}>, "empty": <node>}`.
 
@@ -64,7 +66,20 @@ pub struct Vars {
     pub source_media: Option<String>,
     pub start_media: Option<String>,
     pub crop: Option<Value>,
+    /// Length of the source clip as Flow lists it: whole seconds and nanoseconds.
+    pub source_length: Option<(u64, u32)>,
     pub refs: Vec<String>,
+}
+
+/// Frames per second Flow counts an edit source's span in (measured: a 6.1 s clip is
+/// sent as frames 0..183).
+pub const SOURCE_FPS: f64 = 30.0;
+
+/// The last frame index Flow sends for a source of `length`.
+#[must_use]
+pub fn source_end_frame(length: (u64, u32)) -> u64 {
+    let secs = length.0 as f64 + f64::from(length.1) / 1e9;
+    (secs * SOURCE_FPS).round() as u64
 }
 
 fn ctx() -> Value {
@@ -248,6 +263,16 @@ fn render_node(
                     .crop
                     .clone()
                     .ok_or_else(|| missing("a start frame crop"))?,
+                "SOURCE_LENGTH" => {
+                    let (secs, nanos) = vars
+                        .source_length
+                        .ok_or_else(|| missing("the source clip's length"))?;
+                    json!([secs, nanos])
+                }
+                "SOURCE_END_FRAME" => json!(source_end_frame(
+                    vars.source_length
+                        .ok_or_else(|| missing("the source clip's length"))?
+                )),
                 "REF" => json!(current_ref.ok_or_else(|| missing("a reference inside $each"))?),
                 n if n.starts_with("UUID") => {
                     json!(
@@ -678,5 +703,11 @@ mod tests {
         assert_eq!(tpl[0][0][7], json!(["{{DURATION}}"]));
         assert_eq!(tpl[0][0][2], json!("{{ASPECT}}"));
         assert_eq!(report.fresh_ids, 3);
+    }
+
+    #[test]
+    fn source_span() {
+        assert_eq!(source_end_frame((6, 100_000_000)), 183);
+        assert_eq!(source_end_frame((10, 0)), 300);
     }
 }

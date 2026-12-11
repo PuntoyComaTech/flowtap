@@ -247,6 +247,42 @@ pub fn is_uuid(s: &str) -> bool {
     uuid_re().is_match(s)
 }
 
+/// Whether a (form-encoded) request body carries a reCAPTCHA Enterprise token.
+#[must_use]
+pub fn carries_token(body: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re =
+        RE.get_or_init(|| regex::Regex::new(r"0cAF[A-Za-z0-9_-]{100,}").expect("static regex"));
+    let decoded: String = url::form_urlencoded::parse(body.as_bytes())
+        .map(|(k, v)| format!("{k}={v}&"))
+        .collect();
+    re.is_match(body) || re.is_match(&decoded)
+}
+
+/// The length of a video record as Flow lists it (`[width, height, [seconds, nanos]]` inside
+/// the record of `workflow_id`).
+#[must_use]
+pub fn video_length(frame: &Value, workflow_id: &str) -> Option<(u64, u32)> {
+    fn span(v: &Value) -> Option<(u64, u32)> {
+        let a = v.as_array()?;
+        if a.len() >= 3 && a[0].is_u64() && a[1].is_u64() {
+            let l = a[2].as_array()?;
+            if l.len() == 2 {
+                return Some((l[0].as_u64()?, u32::try_from(l[1].as_u64()?).ok()?));
+            }
+        }
+        a.iter().find_map(span)
+    }
+    fn record<'a>(v: &'a Value, id: &str) -> Option<&'a Value> {
+        let a = v.as_array()?;
+        if a.first().and_then(Value::as_str) == Some(id) && a.len() > 3 {
+            return Some(v);
+        }
+        a.iter().find_map(|c| record(c, id))
+    }
+    span(record(frame, workflow_id)?)
+}
+
 /// Index into nested arrays.
 pub fn at<'a>(v: &'a Value, path: &[usize]) -> Option<&'a Value> {
     let mut cur = v;
@@ -740,5 +776,32 @@ mod tests {
         assert!(key_re().is_match("veo_3_1_i2v_lite"));
         assert!(key_re().is_match("models/omni_extend"));
         assert!(!key_re().is_match("a cat on a mat"));
+    }
+
+    #[test]
+    fn tokens_and_lengths() {
+        let tok = format!("0cAF{}", "x".repeat(120));
+        assert!(carries_token(&format!("f.req=%5B%22{tok}%22%5D&at=y")));
+        assert!(!carries_token("f.req=%5B%5D&at=y"));
+        let wf = "913f2f73-c225-4d30-8455-d3e43f437484";
+        // As Zzl0ze lists an uploaded clip once Flow has processed it.
+        let frame = json!([
+            null,
+            [],
+            [[
+                wf,
+                "P",
+                "M",
+                null,
+                null,
+                [[1, 2]],
+                null,
+                [null, [1280, 2274, [6, 100_000_000]], null]
+            ]]
+        ]);
+        assert_eq!(video_length(&frame, wf), Some((6, 100_000_000)));
+        assert_eq!(video_length(&frame, "other"), None);
+        let processing = json!([null, [], [[wf, "P", "M", null, null, [[1, 2]]]]]);
+        assert_eq!(video_length(&processing, wf), None);
     }
 }

@@ -85,7 +85,7 @@ impl Flow {
             },
             timeout.as_secs()
         );
-        let captured = crate::ui::capture_billed(&page, abort, timeout, &rpc::BILLED).await;
+        let captured = crate::ui::capture_billed(&page, abort, timeout, &rpc::BILLED, None).await;
         let captured = match captured {
             Ok(c) => c,
             Err(e) => {
@@ -93,6 +93,134 @@ impl Flow {
                 return Err(e);
             }
         };
+        self.learn(project, captured, abort).await
+    }
+
+    /// Capture Flow's Omni edit request without a person: upload the clip and the reference
+    /// images, prepare the request in Flow's prompt bar (agent off, video, ingredients, the
+    /// clip's aspect, 360p, the prompt), click Generate and cancel the request before it
+    /// leaves the browser. Nothing is spent; the learned template then serves `edit`.
+    ///
+    /// # Errors
+    /// Upload, session and UI errors; `Ui` when Flow's page does not match the steps.
+    pub async fn capture_edit_auto(
+        &self,
+        project: &str,
+        spec: &AutoEdit,
+        timeout: Duration,
+    ) -> Result<CaptureResult> {
+        if !crate::wire::is_uuid(project) {
+            return Err(Error::InvalidInput("capture needs a project id".into()));
+        }
+        let info = crate::mp4::read_file(&spec.clip)?.ok_or_else(|| {
+            Error::InvalidInput(format!("{}: not a readable mp4", spec.clip.display()))
+        })?;
+        if spec.references.len() > crate::models::max_references(Model::Omni12Flash, Mode::Edit) {
+            return Err(Error::InvalidInput(
+                "an Omni edit takes at most 5 reference images".into(),
+            ));
+        }
+        let clip_title = spec
+            .clip
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| Error::InvalidInput("the clip needs a file name".into()))?
+            .to_string();
+        let mut ref_titles = Vec::with_capacity(spec.references.len());
+        for r in &spec.references {
+            self.upload_image(r, project).await?;
+            ref_titles.push(
+                r.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+        }
+        let up = self.upload_video(&spec.clip, project).await?;
+        // Flow lists a clip's size and length once it has processed it; a clip still
+        // processing is not attached as the edit source.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+        while self
+            .source_length(project, &up.workflow_id)
+            .await?
+            .is_none()
+        {
+            if tokio::time::Instant::now() > deadline {
+                return Err(Error::Timeout {
+                    detail: "Flow did not finish processing the uploaded clip".into(),
+                    charged: crate::error::Charged::No,
+                });
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        let page = {
+            let guard = self.live().await?;
+            let live = guard
+                .as_ref()
+                .ok_or_else(|| Error::Browser("no browser".into()))?;
+            live.page.clone()
+        };
+        page.goto(
+            &format!("{}/project/{project}", self.cfg.flow.origin),
+            Duration::from_secs(60),
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let setup = crate::ui::EditSetup {
+            clip_title: &clip_title,
+            ref_titles: &ref_titles,
+            prompt: &spec.prompt,
+            portrait: info.height >= info.width,
+        };
+        let prepared = crate::ui::prepare_edit(&page, &setup).await;
+        if let Err(e) = &prepared {
+            let shot = self
+                .cfg
+                .templates_dir()
+                .join("captures")
+                .join(format!("ui-failure-{}.png", uuid::Uuid::new_v4()));
+            if crate::ui::screenshot(&page, &shot).await.is_ok() {
+                tracing::warn!(error = %e, screenshot = %shot.display(), "automated capture step failed");
+            }
+        }
+        let captured = match prepared {
+            Ok(()) => {
+                crate::ui::capture_billed(
+                    &page,
+                    true,
+                    timeout,
+                    &rpc::BILLED,
+                    Some(crate::ui::CLICK_GENERATE_JS),
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        let captured = match captured {
+            Ok(c) => c,
+            Err(e) => {
+                self.close().await;
+                return Err(e);
+            }
+        };
+        tracing::info!(rpc = %captured.rpcid, "captured Flow's submit and cancelled it");
+        if captured.rpcid != rpc::EDIT {
+            self.close().await;
+            return Err(Error::Ui(format!(
+                "Flow sent {} instead of an edit (jIps6): the clip was not attached as the source; nothing was saved or spent",
+                captured.rpcid
+            )));
+        }
+        self.learn(project, captured, true).await
+    }
+
+    /// Turn a captured submit into a template (or a raw capture file for an unknown kind).
+    async fn learn(
+        &self,
+        project: &str,
+        captured: crate::ui::CapturedCall,
+        abort: bool,
+    ) -> Result<CaptureResult> {
         // Learn which ids are what from the project listing.
         let items = self.media(project).await.unwrap_or_default();
         let mut known = KnownIds {
@@ -126,7 +254,10 @@ impl Flow {
             );
         }
         self.close().await;
-        let (payload, report) = template::templatize(&captured.payload, &known);
+        let (mut payload, report) = template::templatize(&captured.payload, &known);
+        if captured.rpcid == rpc::EDIT {
+            pin_edit_span(&mut payload, &captured.payload);
+        }
         let mode = mode_of(&captured.rpcid);
         let model = model_of(report.model_key.as_deref());
         let mut path = None;
@@ -177,6 +308,44 @@ impl Flow {
             report,
             aborted: abort,
         })
+    }
+}
+
+/// The clip, references and prompt of an automated edit capture.
+#[derive(Debug, Clone)]
+pub struct AutoEdit {
+    pub clip: PathBuf,
+    pub references: Vec<PathBuf>,
+    pub prompt: String,
+}
+
+/// Flow's edit entry names its source as `[null, workflow, 0, end frame, null, [], [s, ns]]`
+/// (measured 2026-12-11) and ends with a one-int list that is not the duration (`[4]` for a
+/// 6 s clip). The span must follow each new source; the trailing list stays as captured.
+fn pin_edit_span(tpl: &mut serde_json::Value, captured: &serde_json::Value) {
+    use serde_json::Value;
+    let Some(entry) = tpl.pointer_mut("/0/0").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if let Some(src) = entry.first_mut().and_then(Value::as_array_mut)
+        && src.get(1) == Some(&json!("{{SOURCE_WORKFLOW}}"))
+        && src.len() >= 7
+    {
+        if src[3].is_u64() {
+            src[3] = json!("{{SOURCE_END_FRAME}}");
+        }
+        if src[6]
+            .as_array()
+            .is_some_and(|l| l.len() == 2 && l.iter().all(Value::is_u64))
+        {
+            src[6] = json!("{{SOURCE_LENGTH}}");
+        }
+    }
+    let last = entry.len().saturating_sub(1);
+    if entry.get(last) == Some(&json!(["{{DURATION}}"]))
+        && let Some(orig) = captured.pointer(&format!("/0/0/{last}"))
+    {
+        entry[last] = orig.clone();
     }
 }
 
@@ -284,6 +453,85 @@ mod tests {
             tpl[0][0][8],
             json!({"$each": "REFS", "item": [null, "{{REF}}"], "empty": null})
         );
+    }
+
+    #[test]
+    fn recorded_edit_becomes_a_reusable_template() {
+        // Flow's own jIps6 (token and project redacted), captured 2026-12-11.
+        // A token-length stand-in for the redacted reCAPTCHA token.
+        let token = "t".repeat(300);
+        let captured: serde_json::Value = serde_json::from_str(
+            &include_str!("fixtures/jIps6-request.json").replace("<TOKEN>", &token),
+        )
+        .unwrap();
+        let wf = "913f2f73-c225-4d30-8455-d3e43f437484";
+        let refs = [
+            "a5cf992a-b966-442c-859f-30a3e8bacf81",
+            "95a7cf9a-a9c6-4a17-86ff-e9ff0a521edd",
+            "57ef8de2-7cd7-4f69-83be-4bae88cebbc1",
+        ];
+        let mut known = KnownIds {
+            project: "00000000-0000-4000-8000-0000000000a1".into(),
+            ..Default::default()
+        };
+        pin_edit_ids(
+            &captured,
+            Some("/project/x"),
+            &[(wf.into(), "67a7110f-b28e-4ad5-b3eb-d4befd489301".into())],
+            &mut known,
+        );
+        assert_eq!(known.image_media, refs.map(String::from).to_vec());
+        let (mut tpl, report) = crate::template::templatize(&captured, &known);
+        pin_edit_span(&mut tpl, &captured);
+        assert!(report.source_workflow_found && report.prompt_found && report.token_found);
+        assert_eq!(
+            report.model_key.as_deref(),
+            Some("macaron_cookie_edit_360p")
+        );
+        assert_eq!(
+            tpl[0][0][0],
+            json!([
+                null,
+                "{{SOURCE_WORKFLOW}}",
+                0,
+                "{{SOURCE_END_FRAME}}",
+                null,
+                [],
+                "{{SOURCE_LENGTH}}"
+            ])
+        );
+        // The trailing [4] is not the clip's duration: it stays as Flow sent it.
+        assert_eq!(tpl[0][0][12], json!([4]));
+        let t = Template {
+            rpc: "jIps6".into(),
+            action: "VIDEO_GENERATION".into(),
+            source_path: "/project/{{PROJECT}}".into(),
+            origin: Origin::Captured,
+            note: String::new(),
+            fixed_refs: None,
+            payload: tpl,
+        };
+        // Rendering the same values gives back Flow's request, client ids aside.
+        let vars = crate::template::Vars {
+            project: "00000000-0000-4000-8000-0000000000a1".into(),
+            token: token.clone(),
+            prompt: captured[0][0][1][2][0][0][0].as_str().unwrap().into(),
+            model_key: "macaron_cookie_edit_360p".into(),
+            aspect: 1,
+            duration: Some(6),
+            source_workflow: Some(wf.into()),
+            source_media: Some("67a7110f-b28e-4ad5-b3eb-d4befd489301".into()),
+            source_length: Some((6, 100_000_000)),
+            refs: refs.map(String::from).to_vec(),
+            ..Default::default()
+        };
+        let mut out = t.render(&vars).map_err(|e| e.to_string()).unwrap();
+        let mut want = captured.clone();
+        for p in ["/0/0/4/4", "/0/0/4/5", "/2/0"] {
+            *out.pointer_mut(p).unwrap() = json!("ID");
+            *want.pointer_mut(p).unwrap() = json!("ID");
+        }
+        assert_eq!(out, want);
     }
 
     #[test]
