@@ -10,7 +10,9 @@
 //! The library entry point is [`Flow`].
 
 pub mod config;
+pub mod cookies;
 pub mod error;
+pub mod keystore;
 pub mod redact;
 
 pub use config::Config;
