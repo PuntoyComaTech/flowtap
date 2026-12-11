@@ -586,17 +586,23 @@ impl ServerHandler for Server {
     }
 }
 
-/// Run the server on stdin/stdout until the client disconnects.
-pub async fn serve(config: Option<&Path>, no_spend: bool) -> flowtap::Result<()> {
-    let cfg = Config::load(config)?;
-    let idle = Duration::from_secs(cfg.browser.idle_close_s.max(60));
-    let flow = Arc::new(Flow::open(cfg).await?);
+/// The tools this server registers: everything, or with `no_spend` nothing that can spend.
+fn tool_router(no_spend: bool) -> ToolRouter<Server> {
     let mut router = Server::tool_router();
     if no_spend {
         for t in SPEND_TOOLS {
             router.remove_route(t);
         }
     }
+    router
+}
+
+/// Run the server on stdin/stdout until the client disconnects.
+pub async fn serve(config: Option<&Path>, no_spend: bool) -> flowtap::Result<()> {
+    let cfg = Config::load(config)?;
+    let idle = Duration::from_secs(cfg.browser.idle_close_s.max(60));
+    let flow = Arc::new(Flow::open(cfg).await?);
+    let router = tool_router(no_spend);
     let server = Server {
         flow: Arc::clone(&flow),
         no_spend,
@@ -625,4 +631,55 @@ pub async fn serve(config: Option<&Path>, no_spend: bool) -> flowtap::Result<()>
     let _ = service.waiting().await;
     flow.close().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(no_spend: bool) -> Vec<String> {
+        let mut n: Vec<String> = tool_router(no_spend)
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        n.sort();
+        n
+    }
+
+    #[test]
+    fn no_spend_registers_no_spending_tool() {
+        let all = names(false);
+        let safe = names(true);
+        for t in SPEND_TOOLS {
+            assert!(
+                all.contains(&t.to_string()),
+                "{t} missing from the full server"
+            );
+            assert!(
+                !safe.contains(&t.to_string()),
+                "{t} registered under --no-spend"
+            );
+        }
+        // The free-guarded image tool and the free reads stay.
+        for t in ["image", "credits", "upscale", "quote", "download"] {
+            assert!(
+                safe.contains(&t.to_string()),
+                "{t} missing under --no-spend"
+            );
+        }
+        assert_eq!(all.len(), safe.len() + SPEND_TOOLS.len());
+    }
+
+    #[test]
+    fn image_arguments_map_to_a_request() {
+        let a: ImageArg =
+            serde_json::from_value(json!({"prompt": "x", "aspect": "1:1", "count": 2})).unwrap();
+        let r = to_image_request(a).unwrap();
+        assert_eq!(r.count, 2);
+        assert_eq!(r.aspect, flowtap::ImageAspect::Square);
+        let bad: ImageArg =
+            serde_json::from_value(json!({"prompt": "x", "aspect": "4:3"})).unwrap();
+        assert!(to_image_request(bad).is_err());
+    }
 }

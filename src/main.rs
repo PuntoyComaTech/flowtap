@@ -683,4 +683,89 @@ mod tests {
         assert_eq!(req.references, vec!["r.png".to_string()]);
         assert!(g.dry_run);
     }
+
+    #[test]
+    fn image_args_parse() {
+        let cli = Cli::try_parse_from([
+            "flowtap",
+            "image",
+            "-p",
+            "a cloth",
+            "--ref",
+            "a.jpg",
+            "--ref",
+            "b.jpg",
+            "--aspect",
+            "1:1",
+            "--count",
+            "2",
+            "--size",
+            "1k",
+            "--thinking",
+            "high",
+            "--dry-run",
+        ])
+        .unwrap();
+        let Cmd::Image {
+            references,
+            count,
+            dry_run,
+            aspect,
+            ..
+        } = cli.cmd
+        else {
+            panic!()
+        };
+        assert_eq!(references, vec!["a.jpg".to_string(), "b.jpg".to_string()]);
+        assert_eq!((count, dry_run, aspect.as_str()), (2, true, "1:1"));
+    }
+
+    #[test]
+    fn capture_auto_needs_a_clip_and_a_prompt_and_never_lets_through() {
+        let ok = Cli::try_parse_from([
+            "flowtap",
+            "capture",
+            "--project",
+            "P",
+            "--auto",
+            "--clip",
+            "c.mp4",
+            "-p",
+            "x",
+            "--ref",
+            "r.png",
+        ]);
+        assert!(ok.is_ok());
+        assert!(
+            Cli::try_parse_from(["flowtap", "capture", "--project", "P", "--auto", "-p", "x"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "flowtap",
+                "capture",
+                "--project",
+                "P",
+                "--auto",
+                "--clip",
+                "c.mp4"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "flowtap",
+                "capture",
+                "--project",
+                "P",
+                "--auto",
+                "--clip",
+                "c.mp4",
+                "-p",
+                "x",
+                "--let-through",
+            ])
+            .is_err()
+        );
+    }
 }

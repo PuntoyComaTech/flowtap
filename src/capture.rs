@@ -127,23 +127,21 @@ impl Flow {
                 "an Omni edit takes at most 5 reference images".into(),
             ));
         }
-        let clip_title = spec
-            .clip
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| Error::InvalidInput("the clip needs a file name".into()))?
-            .to_string();
+        // Flow shows an item under the name it was first uploaded with; a cached upload
+        // keeps that name, whatever the local file is called now.
         let mut ref_titles = Vec::with_capacity(spec.references.len());
         for r in &spec.references {
             self.upload_image(r, project).await?;
-            ref_titles.push(
-                r.file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_string(),
-            );
+            ref_titles.push(self.uploaded_name(r, project)?);
         }
         let up = self.upload_video(&spec.clip, project).await?;
+        let clip_name = self.uploaded_name(&spec.clip, project)?;
+        // A video is listed under its file name without the extension.
+        let clip_title = std::path::Path::new(&clip_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&clip_name)
+            .to_string();
         // Flow lists a clip's size and length once it has processed it; a clip still
         // processing is not attached as the edit source.
         self.wait_processed(project, &up.workflow_id).await?;
@@ -211,6 +209,19 @@ impl Flow {
             )));
         }
         self.learn(project, captured, true).await
+    }
+
+    /// The name a file was uploaded into `project` under (the ledger's upload cache), else
+    /// its own file name.
+    fn uploaded_name(&self, path: &std::path::Path, project: &str) -> Result<String> {
+        let sha = crate::ledger::file_sha256(&std::fs::read(path)?);
+        if let Some(name) = self.ledger.upload_name(&sha, project)? {
+            return Ok(name);
+        }
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+            .ok_or_else(|| Error::InvalidInput(format!("{}: no file name", path.display())))
     }
 
     /// Turn a captured submit into a template (or a raw capture file for an unknown kind).

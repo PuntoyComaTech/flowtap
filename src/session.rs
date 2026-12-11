@@ -74,7 +74,7 @@ impl Flow {
                 .as_mut()
                 .ok_or_else(|| Error::Browser("no browser".into()))?;
             live.tokens = None;
-            let t = self.fetch_shell(live).await?;
+            let t = self.fetch_shell_rotating(live).await?;
             let bl = t.bl.clone();
             live.tokens = Some(t);
             bl

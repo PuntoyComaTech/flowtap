@@ -626,6 +626,19 @@ impl Ledger {
             .optional()?)
     }
 
+    /// The file name a cached upload was made under.
+    pub fn upload_name(&self, sha: &str, project_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT file_name FROM uploads WHERE sha256 = ?1 AND project_id = ?2",
+                params![sha, project_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     /// Remember an upload.
     pub fn upload_store(
         &self,
@@ -776,6 +789,8 @@ mod tests {
             Some(("M1".into(), None))
         );
         assert_eq!(l.upload_lookup("sha", "Q").unwrap(), None);
+        assert_eq!(l.upload_name("sha", "P").unwrap().as_deref(), Some("a.png"));
+        assert_eq!(l.upload_name("sha", "Q").unwrap(), None);
         assert_ne!(
             l.events(&j.id).unwrap(),
             [] as [(

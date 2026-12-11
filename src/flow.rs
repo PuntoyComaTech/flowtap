@@ -397,6 +397,29 @@ impl Flow {
     }
 
     /// GET the app shell and read the session tokens.
+    /// [`Flow::fetch_shell`], but when Flow says signed out, load Flow once in the browser
+    /// first (Chromium rotates the session cookies on a page load, as a person's browser
+    /// would) and ask again before reporting the session expired.
+    pub(crate) async fn fetch_shell_rotating(&self, live: &Live) -> Result<ShellTokens> {
+        match self.fetch_shell(live).await {
+            Err(Error::SessionExpired(first)) => {
+                let landed = live
+                    .page
+                    .goto(
+                        &format!("{}/", self.cfg.flow.origin),
+                        Duration::from_secs(45),
+                    )
+                    .await?;
+                if landed.contains("accounts.google.com") || landed.contains("/about") {
+                    return Err(Error::SessionExpired(first));
+                }
+                tracing::info!("Flow's page loaded signed in; reading the session again");
+                self.fetch_shell(live).await
+            }
+            other => other,
+        }
+    }
+
     pub(crate) async fn fetch_shell(&self, live: &Live) -> Result<ShellTokens> {
         let cookie = self.cookie_header(live).await?;
         let resp = self
@@ -466,7 +489,7 @@ impl Flow {
         if let Some(t) = &live.tokens {
             return Ok(t.clone());
         }
-        let t = self.fetch_shell(live).await?;
+        let t = self.fetch_shell_rotating(live).await?;
         live.tokens = Some(t.clone());
         Ok(t)
     }
