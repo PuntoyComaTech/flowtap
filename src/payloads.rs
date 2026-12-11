@@ -7,8 +7,21 @@ use base64::Engine;
 use serde_json::{Value, json};
 
 /// The request context every write carries: project and reCAPTCHA token.
+#[must_use]
 pub fn context(project_id: &str, token: &str) -> Value {
-    json!([null, 22, null, null, null, project_id, null, null, null, null, [token, 1]])
+    json!([
+        null,
+        22,
+        null,
+        null,
+        null,
+        project_id,
+        null,
+        null,
+        null,
+        null,
+        [token, 1]
+    ])
 }
 
 /// RPC ids flowtap sends.
@@ -47,54 +60,85 @@ pub mod rpc {
     pub const INTERPOLATE: &str = "nprQif";
     /// Extend submit.
     pub const EXTEND: &str = "fZytfe";
+    /// Image generation (Nano Banana; free, priced 0 in the catalog).
+    pub const IMAGE: &str = "ogiZ0b";
 
     /// Every RPC that spends credits (a submit). Nothing else may carry a billed request.
     pub const BILLED: [&str; 6] = [T2V, I2V, R2V, EDIT, INTERPOLATE, EXTEND];
 }
 
 /// `UpteDb`: one page of the project listing.
+#[must_use]
 pub fn projects_page(page_token: Option<&str>) -> Value {
     json!(["projects/*", 100, page_token, null, null, null, [1]])
 }
 
 /// `Zzl0ze`: one project's contents.
+#[must_use]
 pub fn project_contents(project_id: &str) -> Value {
     json!([format!("projects/{project_id}"), null, null, null, [1]])
 }
 
 /// `ngNC2`: read one project.
+#[must_use]
 pub fn project_read(project_id: &str) -> Value {
     json!([format!("tools/PINHOLE/projects/{project_id}")])
 }
 
 /// `jHPbke`: create a project titled `title`.
+#[must_use]
 pub fn project_create(title: &str) -> Value {
     json!(["projects/*", [null, [title]], [null, 22]])
 }
 
 /// `jwpduf`: poll one record.
+#[must_use]
 pub fn poll(workflow_id: &str) -> Value {
     json!([null, null, [[workflow_id]]])
 }
 
 /// `as29s`: read one record's signed URLs.
+#[must_use]
 pub fn result(workflow_id: &str) -> Value {
     json!([workflow_id])
 }
 
 /// `QZasKb`: the 270p GIF of one clip.
+#[must_use]
 pub fn gif(workflow_id: &str) -> Value {
     json!([null, workflow_id])
 }
 
 /// `maseQ`: upload one image (bytes inline as base64).
-pub fn upload_image(project_id: &str, token: &str, bytes: &[u8], mime: &str, display_name: &str, ids: (&str, &str)) -> Value {
+#[must_use]
+pub fn upload_image(
+    project_id: &str,
+    token: &str,
+    bytes: &[u8],
+    mime: &str,
+    display_name: &str,
+    ids: (&str, &str),
+) -> Value {
     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-    json!([context(project_id, token), data, mime, 1, null, null, null, null, display_name, null, ids.0, ids.1])
+    json!([
+        context(project_id, token),
+        data,
+        mime,
+        1,
+        null,
+        null,
+        null,
+        null,
+        display_name,
+        null,
+        ids.0,
+        ids.1
+    ])
 }
 
 /// `p0UkFb`: export (upscale) one clip. 32 item slots, as Flow's download menu sends them.
 #[allow(clippy::too_many_arguments)]
+#[must_use]
 pub fn export(
     project_id: &str,
     token: &str,
@@ -115,6 +159,7 @@ pub fn export(
 }
 
 /// The MIME type of an image from its magic bytes.
+#[must_use]
 pub fn image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Some("image/jpeg")
@@ -130,29 +175,35 @@ pub fn image_mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// A fresh client id as Flow's app makes them (upper-case UUID).
+#[must_use]
 pub fn client_id() -> String {
     uuid::Uuid::new_v4().to_string().to_uppercase()
 }
 
 /// The centred crop of a start frame to the video aspect, `[top, left, bottom, right]` in
 /// fractions, `0` sent as `null` and `1` as `1`, six decimals (as the app sends it).
+#[must_use]
 pub fn centred_crop(width: u32, height: u32, aspect_slot: i64) -> Value {
-    let target = if aspect_slot == 1 { 9.0 / 16.0 } else { 16.0 / 9.0 };
+    let target = if aspect_slot == 1 {
+        9.0 / 16.0
+    } else {
+        16.0 / 9.0
+    };
     let source = f64::from(width) / f64::from(height.max(1));
     let bx = if source > target {
         let f = target / source;
-        [0.0, (1.0 - f) / 2.0, 1.0, (1.0 + f) / 2.0]
+        [0.0, (1.0 - f) / 2.0, 1.0, f64::midpoint(1.0, f)]
     } else {
         let f = source / target;
-        [(1.0 - f) / 2.0, 0.0, (1.0 + f) / 2.0, 1.0]
+        [(1.0 - f) / 2.0, 0.0, f64::midpoint(1.0, f), 1.0]
     };
     Value::Array(
         bx.iter()
             .map(|v| {
                 let r = (v * 1e6).round() / 1e6;
-                if r == 0.0 {
+                if r.abs() < f64::EPSILON {
                     Value::Null
-                } else if r == 1.0 {
+                } else if (r - 1.0).abs() < f64::EPSILON {
                     json!(1)
                 } else {
                     json!(r)
@@ -169,14 +220,26 @@ mod tests {
     #[test]
     fn crop_matches_app() {
         // A 1200x630 frame into 16:9 (measured by gflow): [null, 0.033333, 1, 0.966667].
-        assert_eq!(centred_crop(1200, 630, 2), json!([null, 0.033333, 1, 0.966667]));
+        assert_eq!(
+            centred_crop(1200, 630, 2),
+            json!([null, 0.033_333, 1, 0.966_667])
+        );
         // A 9:16 frame into 9:16 is the full frame.
         assert_eq!(centred_crop(720, 1280, 1), json!([null, null, 1, 1]));
     }
 
     #[test]
     fn export_shape() {
-        let p = export("P", "T", "W", "M", 1, 2, "veo_3_1_upsampler_1080p", ("A", "B"));
+        let p = export(
+            "P",
+            "T",
+            "W",
+            "M",
+            1,
+            2,
+            "veo_3_1_upsampler_1080p",
+            ("A", "B"),
+        );
         let item = &p[0][0];
         assert_eq!(item.as_array().unwrap().len(), 32);
         assert_eq!(item[0], json!([null, "W"]));
@@ -191,7 +254,14 @@ mod tests {
 
     #[test]
     fn upload_shape() {
-        let p = upload_image("P", "T", b"\x89PNG\r\n\x1a\nxx", "image/png", "a.png", ("A", "B"));
+        let p = upload_image(
+            "P",
+            "T",
+            b"\x89PNG\r\n\x1a\nxx",
+            "image/png",
+            "a.png",
+            ("A", "B"),
+        );
         assert_eq!(p.as_array().unwrap().len(), 12);
         assert_eq!(p[2], json!("image/png"));
         assert_eq!(p[8], json!("a.png"));
@@ -207,10 +277,19 @@ mod tests {
 
     #[test]
     fn reads() {
-        assert_eq!(projects_page(None), json!(["projects/*", 100, null, null, null, null, [1]]));
-        assert_eq!(project_contents("P"), json!(["projects/P", null, null, null, [1]]));
+        assert_eq!(
+            projects_page(None),
+            json!(["projects/*", 100, null, null, null, null, [1]])
+        );
+        assert_eq!(
+            project_contents("P"),
+            json!(["projects/P", null, null, null, [1]])
+        );
         assert_eq!(poll("W"), json!([null, null, [["W"]]]));
-        assert_eq!(project_create("t"), json!(["projects/*", [null, ["t"]], [null, 22]]));
+        assert_eq!(
+            project_create("t"),
+            json!(["projects/*", [null, ["t"]], [null, 22]])
+        );
     }
 
     #[test]

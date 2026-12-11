@@ -9,6 +9,11 @@
 //!
 //! The library entry point is [`Flow`].
 
+// Every fallible function returns the one crate error type, [`Error`], whose variants are
+// documented in `error.rs` together with whether credits may have been spent and the next
+// step; repeating that in an `# Errors` section on each function would add nothing.
+#![allow(clippy::missing_errors_doc)]
+
 pub mod browser;
 pub mod capture;
 pub mod cdp;
@@ -16,6 +21,7 @@ pub mod config;
 pub mod cookies;
 pub mod error;
 pub mod flow;
+pub mod image;
 pub mod keystore;
 pub mod ledger;
 pub mod models;
@@ -30,6 +36,11 @@ pub mod wire;
 
 pub use config::Config;
 pub use error::{Charged, Error, NextAction, Result};
-pub use flow::{Credits, Flow, GenRequest, JobResult, MediaItem, Plan, ProjectInfo, UpscaleRequest};
+pub use flow::{
+    Credits, Flow, GenRequest, JobResult, MediaItem, Plan, ProjectInfo, UpscaleRequest,
+};
+pub use image::{
+    ImageAspect, ImageModel, ImagePlan, ImageRequest, ImageResult, ImageSize, Thinking,
+};
 pub use ledger::{Job, State};
 pub use models::{Aspect, Mode, Model, Resolution, Scale};

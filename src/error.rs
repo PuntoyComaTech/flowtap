@@ -45,7 +45,10 @@ pub enum Error {
     #[error("Flow refused the request as unusual activity (reCAPTCHA/WAF): {detail}")]
     Captcha { detail: String, charged: Charged },
     #[error("not enough credits: need {needed:?}, balance {balance:?}")]
-    InsufficientCredits { needed: Option<u32>, balance: Option<u32> },
+    InsufficientCredits {
+        needed: Option<u32>,
+        balance: Option<u32>,
+    },
     #[error("rate limited by Flow: {detail}")]
     RateLimited { detail: String, retry_after_s: u64 },
     #[error("Flow refused the content: {0}")]
@@ -61,7 +64,12 @@ pub enum Error {
     #[error("outcome unknown, not resent: {detail}")]
     Indeterminate { detail: String },
     #[error("Flow rejected the request (code {code:?}, reasons {reasons:?}): {detail}")]
-    Rejected { code: Option<i64>, reasons: Vec<String>, detail: String, charged: Charged },
+    Rejected {
+        code: Option<i64>,
+        reasons: Vec<String>,
+        detail: String,
+        charged: Charged,
+    },
     #[error("the generation failed in Flow: {0}")]
     GenerationFailed(String),
     #[error("Flow's wire format changed: {0}")]
@@ -107,6 +115,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl Error {
     /// Stable machine name of the error kind.
+    #[must_use]
     pub fn kind(&self) -> &'static str {
         match self {
             Error::NoSession(_) => "no_session",
@@ -140,19 +149,22 @@ impl Error {
     }
 
     /// Whether credits may have been spent.
+    #[must_use]
     pub fn charged(&self) -> Charged {
         match self {
             Error::Captcha { charged, .. }
             | Error::Timeout { charged, .. }
             | Error::Rejected { charged, .. }
             | Error::Network { charged, .. } => *charged,
-            Error::Indeterminate { .. } | Error::WireFormat(_) => Charged::Maybe,
-            Error::GenerationFailed(_) => Charged::Maybe,
+            Error::Indeterminate { .. } | Error::WireFormat(_) | Error::GenerationFailed(_) => {
+                Charged::Maybe
+            }
             _ => Charged::No,
         }
     }
 
     /// What to do next.
+    #[must_use]
     pub fn next_action(&self) -> NextAction {
         if self.charged() == Charged::Maybe {
             return NextAction::Reconcile;
@@ -164,7 +176,8 @@ impl Error {
             | Error::UploadTermsRequired(_)
             | Error::UnverifiedShape { .. } => NextAction::Owner,
             Error::Captcha { .. } | Error::RateLimited { .. } | Error::Busy(_) => NextAction::Wait,
-            Error::InsufficientCredits { .. } | Error::SpendCap(_) => NextAction::None,
+            // InsufficientCredits and SpendCap: nothing to do until the owner tops up or the
+            // day turns; they fall to the default below.
             Error::PolicyRefusal(_)
             | Error::InvalidInput(_)
             | Error::Unsupported(_)
@@ -176,11 +189,14 @@ impl Error {
     }
 
     /// Process exit code for the CLI.
+    #[must_use]
     pub fn exit_code(&self) -> i32 {
         match self {
             Error::InvalidInput(_) | Error::Config(_) | Error::Unsupported(_) => 2,
             Error::NoSession(_) | Error::SessionExpired(_) => 10,
-            Error::NeedsOwner(_) | Error::UploadTermsRequired(_) | Error::UnverifiedShape { .. } => 11,
+            Error::NeedsOwner(_)
+            | Error::UploadTermsRequired(_)
+            | Error::UnverifiedShape { .. } => 11,
             Error::Captcha { .. } => 12,
             Error::RateLimited { .. } => 13,
             Error::InsufficientCredits { .. } => 14,
@@ -197,6 +213,7 @@ impl Error {
     }
 
     /// A JSON view for CLI `--json` and MCP results. The message is redacted.
+    #[must_use]
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "ok": false,

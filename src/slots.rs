@@ -27,7 +27,11 @@ pub async fn acquire(dir: &Path, concurrency: u32, wait: Duration) -> Result<Slo
     loop {
         for i in 0..concurrency.max(1) {
             let path = dir.join(format!("generation-{i}.lock"));
-            let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)?;
             if file.try_lock().is_ok() {
                 return Ok(Slot { file, index: i });
             }
@@ -50,7 +54,10 @@ mod tests {
     async fn one_slot_at_a_time() {
         let dir = tempfile::tempdir().unwrap();
         let a = acquire(dir.path(), 1, Duration::ZERO).await.unwrap();
-        assert!(matches!(acquire(dir.path(), 1, Duration::ZERO).await, Err(Error::Busy(_))));
+        assert!(matches!(
+            acquire(dir.path(), 1, Duration::ZERO).await,
+            Err(Error::Busy(_))
+        ));
         drop(a);
         assert!(acquire(dir.path(), 1, Duration::ZERO).await.is_ok());
     }

@@ -22,7 +22,11 @@ fn boxes(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
                 if pos + 16 > data.len() {
                     return None;
                 }
-                (16, u64::from_be_bytes(data[pos + 8..pos + 16].try_into().ok()?) as usize)
+                (
+                    16,
+                    usize::try_from(u64::from_be_bytes(data[pos + 8..pos + 16].try_into().ok()?))
+                        .ok()?,
+                )
             }
             0 => (8, data.len() - pos),
             n => (8, n),
@@ -36,8 +40,8 @@ fn boxes(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     })
 }
 
-fn find<'a>(data: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
-    boxes(data).find(|(k, _)| k == kind).map(|(_, b)| b)
+fn find(data: &[u8], kind: [u8; 4]) -> Option<&[u8]> {
+    boxes(data).find(|(k, _)| *k == kind).map(|(_, b)| b)
 }
 
 fn be32(b: &[u8], at: usize) -> Option<u32> {
@@ -49,11 +53,16 @@ fn be64(b: &[u8], at: usize) -> Option<u64> {
 }
 
 /// Read duration and size from mp4 bytes; `None` when there is no readable `moov`.
+#[must_use]
 pub fn read(data: &[u8]) -> Option<Mp4Info> {
-    let moov = find(data, b"moov")?;
-    let mvhd = find(moov, b"mvhd")?;
+    let moov = find(data, *b"moov")?;
+    let mvhd = find(moov, *b"mvhd")?;
     let version = *mvhd.first()?;
-    let (timescale, duration) = if version == 1 { (be32(mvhd, 20)?, be64(mvhd, 24)?) } else { (be32(mvhd, 12)?, u64::from(be32(mvhd, 16)?)) };
+    let (timescale, duration) = if version == 1 {
+        (be32(mvhd, 20)?, be64(mvhd, 24)?)
+    } else {
+        (be32(mvhd, 12)?, u64::from(be32(mvhd, 16)?))
+    };
     if timescale == 0 {
         return None;
     }
@@ -63,7 +72,9 @@ pub fn read(data: &[u8]) -> Option<Mp4Info> {
         if &kind != b"trak" {
             continue;
         }
-        let Some(tkhd) = find(trak, b"tkhd") else { continue };
+        let Some(tkhd) = find(trak, *b"tkhd") else {
+            continue;
+        };
         let off = if tkhd.first() == Some(&1) { 88 } else { 76 };
         let w = be32(tkhd, off).unwrap_or(0) >> 16;
         let h = be32(tkhd, off + 4).unwrap_or(0) >> 16;
@@ -73,7 +84,13 @@ pub fn read(data: &[u8]) -> Option<Mp4Info> {
             break;
         }
     }
-    Some(Mp4Info { duration_s: duration as f64 / f64::from(timescale), width, height })
+    Some(Mp4Info {
+        // Durations are far below 2^52 time units; the f64 is exact.
+        #[allow(clippy::cast_precision_loss)]
+        duration_s: duration as f64 / f64::from(timescale),
+        width,
+        height,
+    })
 }
 
 /// Read only the head and tail of a file (moov is at one end) to get its info.
@@ -84,9 +101,12 @@ pub fn read_file(path: &std::path::Path) -> std::io::Result<Option<Mp4Info>> {
 
 #[cfg(test)]
 pub(crate) fn synth(duration_ms: u32, width: u32, height: u32) -> Vec<u8> {
-    fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
-        let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
-        v.extend_from_slice(kind);
+    fn bx(kind: [u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = u32::try_from(body.len() + 8)
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        v.extend_from_slice(&kind);
         v.extend_from_slice(body);
         v
     }
@@ -96,12 +116,12 @@ pub(crate) fn synth(duration_ms: u32, width: u32, height: u32) -> Vec<u8> {
     let mut tkhd = vec![0u8; 84];
     tkhd[76..80].copy_from_slice(&(width << 16).to_be_bytes());
     tkhd[80..84].copy_from_slice(&(height << 16).to_be_bytes());
-    let trak = bx(b"trak", &bx(b"tkhd", &tkhd));
-    let mut moov_body = bx(b"mvhd", &mvhd);
+    let trak = bx(*b"trak", &bx(*b"tkhd", &tkhd));
+    let mut moov_body = bx(*b"mvhd", &mvhd);
     moov_body.extend(trak);
-    let mut file = bx(b"ftyp", b"isom\0\0\0\0");
-    file.extend(bx(b"moov", &moov_body));
-    file.extend(bx(b"mdat", &[0u8; 16]));
+    let mut file = bx(*b"ftyp", b"isom\0\0\0\0");
+    file.extend(bx(*b"moov", &moov_body));
+    file.extend(bx(*b"mdat", &[0u8; 16]));
     file
 }
 

@@ -38,6 +38,7 @@ fn patterns() -> &'static [(Regex, &'static str)] {
 }
 
 /// Return `text` with anything secret-looking replaced.
+#[must_use]
 pub fn redact(text: &str) -> String {
     let mut out = text.to_string();
     for (re, rep) in patterns() {
@@ -56,10 +57,12 @@ impl Secret {
         Secret(s.into())
     }
     /// The value. Call only where it is sent to Google.
+    #[must_use]
     pub fn expose(&self) -> &str {
         &self.0
     }
     /// Whether it is empty.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -75,7 +78,7 @@ impl Drop for Secret {
     fn drop(&mut self) {
         // Best-effort wipe of the heap buffer before it is freed.
         let mut bytes = std::mem::take(&mut self.0).into_bytes();
-        for b in bytes.iter_mut() {
+        for b in &mut bytes {
             // SAFETY: plain writes through a valid &mut; volatile keeps them from being elided.
             unsafe { std::ptr::write_volatile(b, 0) };
         }
@@ -89,7 +92,9 @@ mod tests {
     #[test]
     fn redacts_tokens_and_cookies() {
         let token = "A".repeat(200);
-        let s = format!("token {token} cookie SID=abc123; __Secure-1PSIDTS=sidts-xyz; url https://x/y?Signature=zzz&Expires=1");
+        let s = format!(
+            "token {token} cookie SID=abc123; __Secure-1PSIDTS=sidts-xyz; url https://x/y?Signature=zzz&Expires=1"
+        );
         let r = redact(&s);
         assert!(!r.contains(&token));
         assert!(!r.contains("abc123"));

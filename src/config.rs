@@ -26,7 +26,9 @@ impl std::str::FromStr for SessionSource {
             "t3code" | "t3" => Ok(Self::T3code),
             "brave" => Ok(Self::Brave),
             "login" => Ok(Self::Login),
-            other => Err(Error::InvalidInput(format!("unknown session source {other:?} (t3code, brave, login)"))),
+            other => Err(Error::InvalidInput(format!(
+                "unknown session source {other:?} (t3code, brave, login)"
+            ))),
         }
     }
 }
@@ -54,7 +56,7 @@ pub struct BrowserConfig {
     pub password_store: String,
     /// Extra command line arguments.
     pub extra_args: Vec<String>,
-    /// Seconds to wait for the browser to expose its DevTools port.
+    /// Seconds to wait for the browser to expose its `DevTools` port.
     pub launch_timeout_s: u64,
     /// Seconds a long-lived (library/MCP) browser may sit idle before it is closed.
     pub idle_close_s: u64,
@@ -95,7 +97,11 @@ impl Default for SessionConfig {
     fn default() -> Self {
         let home = home_dir();
         Self {
-            sources: vec![SessionSource::T3code, SessionSource::Brave, SessionSource::Login],
+            sources: vec![
+                SessionSource::T3code,
+                SessionSource::Brave,
+                SessionSource::Login,
+            ],
             t3code_dir: home.join(".config/t3code-v2"),
             t3code_keyring_application: "t3code".into(),
             brave_profile_dir: home.join(".config/BraveSoftware/Brave-Origin/Profile 2"),
@@ -117,7 +123,9 @@ pub struct FlowConfig {
     pub default_project: Option<String>,
     /// Title of the project flowtap creates when none is configured.
     pub project_title: String,
-    /// The account's Flow tier for price lookups (1, 2, 3); unset = the highest price.
+    /// The account's Flow tier for price lookups (1, 2, 3); unset = inferred from the third
+    /// plan code of the balance read (`nzlxg`), and a price lookup that still has no tier
+    /// takes the highest listed price (images then require 0 on every tier).
     pub tier: Option<u8>,
 }
 
@@ -147,7 +155,11 @@ pub struct SpendConfig {
 
 impl Default for SpendConfig {
     fn default() -> Self {
-        Self { max_credits_per_call: 60, max_credits_per_day: 600, concurrency: 1 }
+        Self {
+            max_credits_per_call: 60,
+            max_credits_per_day: 600,
+            concurrency: 1,
+        }
     }
 }
 
@@ -163,7 +175,12 @@ pub struct PollConfig {
 
 impl Default for PollConfig {
     fn default() -> Self {
-        Self { initial_interval_s: 5.0, max_interval_s: 20.0, backoff: 1.4, timeout_s: 900 }
+        Self {
+            initial_interval_s: 5.0,
+            max_interval_s: 20.0,
+            backoff: 1.4,
+            timeout_s: 900,
+        }
     }
 }
 
@@ -178,7 +195,11 @@ pub struct Defaults {
 
 impl Default for Defaults {
     fn default() -> Self {
-        Self { aspect: "9:16".into(), resolution: "360p".into(), download_dir: data_dir().join("downloads") }
+        Self {
+            aspect: "9:16".into(),
+            resolution: "360p".into(),
+            download_dir: data_dir().join("downloads"),
+        }
     }
 }
 
@@ -199,7 +220,7 @@ pub struct Config {
 impl Config {
     /// Load from `path`, or the default location; a missing file gives the defaults.
     pub fn load(path: Option<&Path>) -> Result<Self> {
-        let path = path.map(Path::to_path_buf).unwrap_or_else(config_path);
+        let path = path.map_or_else(config_path, Path::to_path_buf);
         let mut cfg: Config = if path.exists() {
             let text = std::fs::read_to_string(&path)?;
             toml::from_str(&text).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?
@@ -252,46 +273,55 @@ impl Config {
     }
 
     /// The ledger database path.
+    #[must_use]
     pub fn ledger_path(&self) -> PathBuf {
         self.data_dir.join("ledger.sqlite3")
     }
 
     /// Directory of captured request templates.
+    #[must_use]
     pub fn templates_dir(&self) -> PathBuf {
         self.data_dir.join("templates")
     }
 
     /// Directory of cross-process locks.
+    #[must_use]
     pub fn locks_dir(&self) -> PathBuf {
         self.data_dir.join("locks")
     }
 
     /// Render as TOML (for `flowtap config show`).
+    #[must_use]
     pub fn to_toml(&self) -> String {
         toml::to_string_pretty(self).unwrap_or_default()
     }
 }
 
 /// The user's home directory.
+#[must_use]
 pub fn home_dir() -> PathBuf {
-    directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
+    directories::BaseDirs::new().map_or_else(|| PathBuf::from("."), |b| b.home_dir().to_path_buf())
 }
 
 /// `~/.local/share/flowtap` (XDG data dir).
+#[must_use]
 pub fn data_dir() -> PathBuf {
-    directories::BaseDirs::new()
-        .map(|b| b.data_dir().join("flowtap"))
-        .unwrap_or_else(|| PathBuf::from(".flowtap"))
+    directories::BaseDirs::new().map_or_else(
+        || PathBuf::from(".flowtap"),
+        |b| b.data_dir().join("flowtap"),
+    )
 }
 
 /// `~/.config/flowtap/config.toml`.
+#[must_use]
 pub fn config_path() -> PathBuf {
     if let Ok(p) = std::env::var("FLOWTAP_CONFIG") {
         return PathBuf::from(p);
     }
-    directories::BaseDirs::new()
-        .map(|b| b.config_dir().join("flowtap/config.toml"))
-        .unwrap_or_else(|| PathBuf::from("flowtap.toml"))
+    directories::BaseDirs::new().map_or_else(
+        || PathBuf::from("flowtap.toml"),
+        |b| b.config_dir().join("flowtap/config.toml"),
+    )
 }
 
 fn expand_tilde(p: &Path) -> PathBuf {
@@ -310,13 +340,22 @@ mod tests {
     fn empty_file_gives_defaults() {
         let cfg: Config = toml::from_str("").unwrap();
         assert_eq!(cfg.spend.concurrency, 1);
-        assert_eq!(cfg.session.sources, vec![SessionSource::T3code, SessionSource::Brave, SessionSource::Login]);
+        assert_eq!(
+            cfg.session.sources,
+            vec![
+                SessionSource::T3code,
+                SessionSource::Brave,
+                SessionSource::Login
+            ]
+        );
         assert_eq!(cfg.defaults.aspect, "9:16");
     }
 
     #[test]
     fn partial_file_overrides() {
-        let cfg: Config = toml::from_str("[spend]\nmax_credits_per_day = 10\n[session]\nsources = [\"brave\"]\n").unwrap();
+        let cfg: Config =
+            toml::from_str("[spend]\nmax_credits_per_day = 10\n[session]\nsources = [\"brave\"]\n")
+                .unwrap();
         assert_eq!(cfg.spend.max_credits_per_day, 10);
         assert_eq!(cfg.spend.max_credits_per_call, 60);
         assert_eq!(cfg.session.sources, vec![SessionSource::Brave]);

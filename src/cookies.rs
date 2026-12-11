@@ -48,6 +48,7 @@ impl SameSite {
     }
 
     /// The CDP enum value, if any.
+    #[must_use]
     pub fn cdp(self) -> Option<&'static str> {
         match self {
             SameSite::None => Some("None"),
@@ -75,17 +76,20 @@ pub struct Cookie {
 
 impl Cookie {
     /// Whether the cookie has expired at `now` (unix seconds).
+    #[must_use]
     pub fn is_expired(&self, now: i64) -> bool {
         matches!(self.expires, Some(t) if t <= now)
     }
 
     /// Whether a browser would send this cookie to `host`.
+    #[must_use]
     pub fn matches_host(&self, host: &str) -> bool {
         domain_matches(&self.host_key, host)
     }
 }
 
 /// Cookie domain matching (RFC 6265 5.1.3), with Chromium's leading-dot convention.
+#[must_use]
 pub fn domain_matches(host_key: &str, host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     match host_key.strip_prefix('.') {
@@ -95,22 +99,34 @@ pub fn domain_matches(host_key: &str, host: &str) -> bool {
 }
 
 /// The cookie domains a Flow session needs. Only these are imported or sent anywhere.
+#[must_use]
 pub fn is_flow_session_domain(host_key: &str) -> bool {
     matches!(
         host_key,
-        ".google.com" | "google.com" | "accounts.google.com" | ".accounts.google.com" | "flow.google.com" | ".flow.google.com" | "labs.google" | ".labs.google"
+        ".google.com"
+            | "google.com"
+            | "accounts.google.com"
+            | ".accounts.google.com"
+            | "flow.google.com"
+            | ".flow.google.com"
+            | "labs.google"
+            | ".labs.google"
     )
 }
 
 /// Whether `cookies` hold a Google sign-in (an unexpired `SID` or `__Secure-1PSID` on
 /// `.google.com`).
+#[must_use]
 pub fn has_google_signin(cookies: &[Cookie], now: i64) -> bool {
-    cookies
-        .iter()
-        .any(|c| c.host_key == ".google.com" && (c.name == "SID" || c.name == "__Secure-1PSID") && !c.is_expired(now))
+    cookies.iter().any(|c| {
+        c.host_key == ".google.com"
+            && (c.name == "SID" || c.name == "__Secure-1PSID")
+            && !c.is_expired(now)
+    })
 }
 
 /// Derive the AES key from a safe-storage password.
+#[must_use]
 pub fn derive_key(password: &[u8]) -> [u8; 16] {
     let mut key = [0u8; 16];
     pbkdf2::pbkdf2_hmac::<sha1::Sha1>(password, SALT, 1, &mut key);
@@ -125,8 +141,12 @@ pub struct Keys {
 
 impl Keys {
     /// Keys for a store whose `v11` password is `password` (or none).
+    #[must_use]
     pub fn new(password: Option<&Secret>) -> Self {
-        Keys { v10: derive_key(b"peanuts"), v11: password.map(|p| derive_key(p.expose().as_bytes())) }
+        Keys {
+            v10: derive_key(b"peanuts"),
+            v11: password.map(|p| derive_key(p.expose().as_bytes())),
+        }
     }
 }
 
@@ -137,18 +157,33 @@ impl std::fmt::Debug for Keys {
 }
 
 /// Decrypt one `encrypted_value`. `host_key` is checked against the v24 hash prefix.
-pub fn decrypt_value(encrypted: &[u8], host_key: &str, db_version: i64, keys: &Keys) -> Result<String> {
+pub fn decrypt_value(
+    encrypted: &[u8],
+    host_key: &str,
+    db_version: i64,
+    keys: &Keys,
+) -> Result<String> {
     if encrypted.len() < 3 {
         return Err(Error::CookieStore("encrypted value too short".into()));
     }
     let (prefix, body) = encrypted.split_at(3);
     let key = match prefix {
         b"v10" => keys.v10,
-        b"v11" => keys
-            .v11
-            .ok_or_else(|| Error::CookieStore("v11 cookie but no safe-storage password in the Secret Service".into()))?,
-        b"v20" => return Err(Error::CookieStore("v20 (app-bound) cookie encryption is not supported".into())),
-        _ => return Err(Error::CookieStore("unknown cookie encryption prefix".into())),
+        b"v11" => keys.v11.ok_or_else(|| {
+            Error::CookieStore(
+                "v11 cookie but no safe-storage password in the Secret Service".into(),
+            )
+        })?,
+        b"v20" => {
+            return Err(Error::CookieStore(
+                "v20 (app-bound) cookie encryption is not supported".into(),
+            ));
+        }
+        _ => {
+            return Err(Error::CookieStore(
+                "unknown cookie encryption prefix".into(),
+            ));
+        }
     };
     let dec = cbc::Decryptor::<aes::Aes128>::new(&key.into(), &IV.into());
     let mut plain = dec
@@ -156,11 +191,15 @@ pub fn decrypt_value(encrypted: &[u8], host_key: &str, db_version: i64, keys: &K
         .map_err(|_| Error::CookieStore("cookie decryption failed (wrong key?)".into()))?;
     if db_version >= 24 {
         if plain.len() < 32 {
-            return Err(Error::CookieStore("decrypted value shorter than its host hash".into()));
+            return Err(Error::CookieStore(
+                "decrypted value shorter than its host hash".into(),
+            ));
         }
         let expected = Sha256::digest(host_key.as_bytes());
         if plain[..32] != expected[..] {
-            return Err(Error::CookieStore("host hash mismatch (wrong key or tampered value)".into()));
+            return Err(Error::CookieStore(
+                "host hash mismatch (wrong key or tampered value)".into(),
+            ));
         }
         plain.drain(..32);
     }
@@ -169,7 +208,14 @@ pub fn decrypt_value(encrypted: &[u8], host_key: &str, db_version: i64, keys: &K
 
 /// Encrypt a value the way Chromium does (tests and round-trips only).
 #[cfg(test)]
-pub fn encrypt_value(plain: &str, host_key: &str, db_version: i64, key: [u8; 16], prefix: &[u8; 3]) -> Vec<u8> {
+#[must_use]
+pub fn encrypt_value(
+    plain: &str,
+    host_key: &str,
+    db_version: i64,
+    key: [u8; 16],
+    prefix: &[u8; 3],
+) -> Vec<u8> {
     use aes::cipher::BlockModeEncrypt;
     let mut data = Vec::new();
     if db_version >= 24 {
@@ -183,7 +229,11 @@ pub fn encrypt_value(plain: &str, host_key: &str, db_version: i64, key: [u8; 16]
 }
 
 fn chrome_time_to_unix(us: i64) -> Option<i64> {
-    if us <= 0 { None } else { Some(us / 1_000_000 - WINDOWS_EPOCH_OFFSET_S) }
+    if us <= 0 {
+        None
+    } else {
+        Some(us / 1_000_000 - WINDOWS_EPOCH_OFFSET_S)
+    }
 }
 
 /// A read-only snapshot of a cookie database (a private copy, deleted on drop).
@@ -196,17 +246,24 @@ impl Snapshot {
     /// Copy `db` to a private temp dir and open the copy read-only and immutable.
     pub fn open(db: &Path) -> Result<Self> {
         if !db.is_file() {
-            return Err(Error::CookieStore(format!("no cookie database at {}", db.display())));
+            return Err(Error::CookieStore(format!(
+                "no cookie database at {}",
+                db.display()
+            )));
         }
         let dir = tempfile::Builder::new()
             .prefix("flowtap-cookies-")
             .tempdir()
             .map_err(|e| Error::CookieStore(format!("temp dir: {e}")))?;
         let copy = dir.path().join("Cookies");
-        std::fs::copy(db, &copy).map_err(|e| Error::CookieStore(format!("copy {}: {e}", db.display())))?;
+        std::fs::copy(db, &copy)
+            .map_err(|e| Error::CookieStore(format!("copy {}: {e}", db.display())))?;
         let uri = format!("file:{}?immutable=1", copy.display());
-        let conn = Connection::open_with_flags(&uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
-            .map_err(|e| Error::CookieStore(format!("open copy: {e}")))?;
+        let conn = Connection::open_with_flags(
+            &uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(|e| Error::CookieStore(format!("open copy: {e}")))?;
         Ok(Snapshot { _dir: dir, conn })
     }
 
@@ -214,9 +271,12 @@ impl Snapshot {
     pub fn version(&self) -> Result<i64> {
         let v: String = self
             .conn
-            .query_row("SELECT value FROM meta WHERE key = 'version'", [], |r| r.get(0))
+            .query_row("SELECT value FROM meta WHERE key = 'version'", [], |r| {
+                r.get(0)
+            })
             .map_err(|e| Error::CookieStore(format!("meta version: {e}")))?;
-        v.parse().map_err(|_| Error::CookieStore("meta version is not a number".into()))
+        v.parse()
+            .map_err(|_| Error::CookieStore("meta version is not a number".into()))
     }
 
     /// Every cookie whose host passes `filter`, decrypted with `keys`.
@@ -260,14 +320,11 @@ impl Snapshot {
             }
             let value = if enc.is_empty() {
                 plain
+            } else if let Ok(v) = decrypt_value(&enc, &host_key, version, keys) {
+                v
             } else {
-                match decrypt_value(&enc, &host_key, version, keys) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        failed += 1;
-                        continue;
-                    }
-                }
+                failed += 1;
+                continue;
             };
             out.push(Cookie {
                 name,
@@ -290,6 +347,7 @@ pub fn read_flow_cookies(db: &Path, keys: &Keys) -> Result<(Vec<Cookie>, usize)>
 }
 
 /// T3 Code keeps one Electron partition per preview; return every `Cookies` DB it has.
+#[must_use]
 pub fn t3code_cookie_dbs(t3_dir: &Path) -> Vec<PathBuf> {
     let mut dbs = Vec::new();
     if let Ok(entries) = std::fs::read_dir(t3_dir.join("Partitions")) {
@@ -309,8 +367,11 @@ pub fn t3code_cookie_dbs(t3_dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Unix time now.
+#[must_use]
 pub fn now_unix() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 #[cfg(test)]
@@ -321,7 +382,11 @@ mod tests {
     fn known_key_derivation() {
         // PBKDF2-HMAC-SHA1("peanuts", "saltysalt", 1, 16): Chromium's fixed v10 key on Linux.
         let k = derive_key(b"peanuts");
-        let hex: String = k.iter().map(|b| format!("{b:02x}")).collect();
+        let hex: String = k.iter().fold(String::new(), |mut s, b| {
+            use std::fmt::Write;
+            let _ = write!(s, "{b:02x}");
+            s
+        });
         assert_eq!(hex, "fd621fe5a2b402539dfa147ca9272778");
     }
 
@@ -329,8 +394,17 @@ mod tests {
     fn v11_roundtrip_with_host_hash() {
         let pw = Secret::new("not-a-real-password");
         let keys = Keys::new(Some(&pw));
-        let enc = encrypt_value("cookie-value-123", ".google.com", 24, derive_key(b"not-a-real-password"), b"v11");
-        assert_eq!(decrypt_value(&enc, ".google.com", 24, &keys).unwrap(), "cookie-value-123");
+        let enc = encrypt_value(
+            "cookie-value-123",
+            ".google.com",
+            24,
+            derive_key(b"not-a-real-password"),
+            b"v11",
+        );
+        assert_eq!(
+            decrypt_value(&enc, ".google.com", 24, &keys).unwrap(),
+            "cookie-value-123"
+        );
         // A different host fails the hash check.
         assert!(decrypt_value(&enc, ".example.com", 24, &keys).is_err());
     }
@@ -339,7 +413,10 @@ mod tests {
     fn v10_roundtrip_old_schema() {
         let keys = Keys::new(None);
         let enc = encrypt_value("abc", "flow.google.com", 18, derive_key(b"peanuts"), b"v10");
-        assert_eq!(decrypt_value(&enc, "flow.google.com", 18, &keys).unwrap(), "abc");
+        assert_eq!(
+            decrypt_value(&enc, "flow.google.com", 18, &keys).unwrap(),
+            "abc"
+        );
     }
 
     #[test]
@@ -371,7 +448,10 @@ mod tests {
     #[test]
     fn time_conversion() {
         assert_eq!(chrome_time_to_unix(0), None);
-        assert_eq!(chrome_time_to_unix(13_000_000_000_000_000), Some(13_000_000_000 - WINDOWS_EPOCH_OFFSET_S));
+        assert_eq!(
+            chrome_time_to_unix(13_000_000_000_000_000),
+            Some(13_000_000_000 - WINDOWS_EPOCH_OFFSET_S)
+        );
     }
 
     #[test]
@@ -403,7 +483,8 @@ mod tests {
         .unwrap();
         drop(c);
         let before = std::fs::read(&db).unwrap();
-        let (cookies, failed) = read_flow_cookies(&db, &Keys::new(Some(&Secret::new("pw")))).unwrap();
+        let (cookies, failed) =
+            read_flow_cookies(&db, &Keys::new(Some(&Secret::new("pw")))).unwrap();
         assert_eq!(failed, 0);
         assert_eq!(cookies.len(), 2);
         let sid = cookies.iter().find(|c| c.name == "SID").unwrap();

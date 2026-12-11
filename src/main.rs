@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use flowtap::config::SessionSource;
-use flowtap::{Aspect, Config, Error, Flow, GenRequest, Mode, Model, Resolution, Scale, UpscaleRequest};
+use flowtap::{
+    Aspect, Config, Error, Flow, GenRequest, ImageRequest, Mode, Model, Resolution, Scale,
+    UpscaleRequest,
+};
 use serde::Serialize;
 use serde_json::json;
 
@@ -13,7 +16,11 @@ use serde_json::json;
 mod mcp;
 
 #[derive(Parser)]
-#[command(name = "flowtap", version, about = "Drive Google Flow: session, credits, upload, Omni 1.2 Flash edit, upscale, download")]
+#[command(
+    name = "flowtap",
+    version,
+    about = "Drive Google Flow: session, credits, upload, Omni 1.2 Flash edit, upscale, download"
+)]
 struct Cli {
     /// Print one JSON object per command (for scripts).
     #[arg(long, global = true)]
@@ -85,6 +92,39 @@ enum Cmd {
         #[command(flatten)]
         g: GenArgs,
     },
+    /// Generate images with Nano Banana (free: refused unless Flow's live catalog prices the
+    /// key at 0 credits on this account's tier).
+    Image {
+        /// What to make.
+        #[arg(long, short)]
+        prompt: String,
+        /// Reference image (file or media id); repeat for several (up to 10).
+        #[arg(long = "ref")]
+        references: Vec<String>,
+        /// 9:16 (default), 1:1 or 16:9.
+        #[arg(long, default_value = "9:16")]
+        aspect: String,
+        /// Images to make, 1-4.
+        #[arg(long, default_value_t = 1)]
+        count: u8,
+        /// nano-banana-3 (default), nano-banana-2.1, nano-banana-2-lite, nano-banana-pro.
+        #[arg(long, default_value = "nano-banana-3")]
+        model: String,
+        /// 4k (default; about 2720 px long side) or 1k.
+        #[arg(long, default_value = "4k")]
+        size: String,
+        /// Reasoning level: low, medium (default) or high.
+        #[arg(long, default_value = "medium")]
+        thinking: String,
+        #[arg(long)]
+        project: Option<String>,
+        /// Output file (one image) or directory (several).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Plan only: catalog price, tier, uploads; sends nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Upscale / export a clip: 1080p (free), 720p (free), gif (free), 4k (billed).
     Upscale {
         /// A flowtap job id or a Flow media id.
@@ -112,19 +152,32 @@ enum Cmd {
         #[arg(long, default_value_t = 20)]
         limit: u32,
     },
-    /// Learn a submit shape from your own request in Flow's UI (visible window).
+    /// Learn a submit shape from a request in Flow's UI: your own in a visible window, or
+    /// with --auto an Omni edit flowtap prepares itself (always cancelled, nothing spent).
     Capture {
         #[arg(long)]
         project: String,
-        /// Let the request through (Flow bills it) instead of cancelling it.
-        #[arg(long)]
+        /// Let the request through (Flow bills it) instead of cancelling it (manual mode only).
+        #[arg(long, conflicts_with = "auto")]
         let_through: bool,
+        /// Prepare and submit the edit in Flow's UI automatically (headless), then cancel it.
+        #[arg(long, requires_all = ["clip", "prompt"])]
+        auto: bool,
+        /// --auto: the clip to edit (mp4, 3-15 s).
+        #[arg(long)]
+        clip: Option<PathBuf>,
+        /// --auto: reference image; repeat for several (up to 5).
+        #[arg(long = "ref")]
+        references: Vec<PathBuf>,
+        /// --auto: the edit prompt.
+        #[arg(long, short)]
+        prompt: Option<String>,
         #[arg(long, default_value_t = 900)]
         timeout_s: u64,
     },
     /// Send one free read RPC and print its reply frame (debugging; read RPCs only).
     RawRead {
-        /// nzlxg, HTrJv, UpteDb, Zzl0ze, ngNC2, jwpduf or as29s.
+        /// nzlxg, `HTrJv`, `UpteDb`, Zzl0ze, ngNC2, jwpduf or as29s.
         rpc: String,
         /// The JSON payload.
         payload: String,
@@ -227,7 +280,7 @@ struct GenArgs {
     /// omni-1.2-flash (default) or veo-3.1-lite.
     #[arg(long)]
     model: Option<String>,
-    /// Seconds (Omni 3-15; edit: the source's length).
+    /// Seconds (Omni 3-15). Not for edit: an edit lasts as long as its source.
     #[arg(long)]
     duration: Option<u32>,
     /// 9:16 (default) or 16:9.
@@ -267,8 +320,16 @@ impl GenArgs {
             start_image: self.quote_image.clone(),
             references: self.references.clone(),
             duration_s: self.duration,
-            aspect: self.aspect.as_deref().map(str::parse::<Aspect>).transpose()?,
-            resolution: self.resolution.as_deref().map(str::parse::<Resolution>).transpose()?,
+            aspect: self
+                .aspect
+                .as_deref()
+                .map(str::parse::<Aspect>)
+                .transpose()?,
+            resolution: self
+                .resolution
+                .as_deref()
+                .map(str::parse::<Resolution>)
+                .transpose()?,
             project: self.project.clone(),
             download: !self.no_download,
             out: self.out.clone(),
@@ -288,7 +349,12 @@ fn print<T: Serialize>(json_mode: bool, v: &T) {
     }
 }
 
-async fn generate(flow: &Flow, json_mode: bool, req: GenRequest, dry_run: bool) -> flowtap::Result<()> {
+async fn generate(
+    flow: &Flow,
+    json_mode: bool,
+    req: GenRequest,
+    dry_run: bool,
+) -> flowtap::Result<()> {
     if dry_run {
         let plan = flow.plan(&req).await?;
         print(json_mode, &plan);
@@ -315,6 +381,8 @@ async fn run(cli: Cli) -> flowtap::Result<()> {
     result
 }
 
+// One match arm per CLI command; splitting it would only move the arms around.
+#[allow(clippy::too_many_lines)]
 async fn dispatch(flow: &Flow, j: bool, cmd: Cmd) -> flowtap::Result<()> {
     match cmd {
         Cmd::Session(s) => match s {
@@ -339,8 +407,16 @@ async fn dispatch(flow: &Flow, j: bool, cmd: Cmd) -> flowtap::Result<()> {
             let fams = flow.catalog().await?;
             let rows: Vec<_> = fams
                 .iter()
-                .flat_map(|f| f.usages.iter().map(move |(k, t)| json!({ "family": f.display_name, "key": k, "tiers": t })))
-                .filter(|r| filter.as_deref().is_none_or(|f| r["key"].as_str().unwrap_or_default().contains(f)))
+                .flat_map(|f| {
+                    f.usages.iter().map(
+                        move |(k, t)| json!({ "family": f.display_name, "key": k, "tiers": t }),
+                    )
+                })
+                .filter(|r| {
+                    filter
+                        .as_deref()
+                        .is_none_or(|f| r["key"].as_str().unwrap_or_default().contains(f))
+                })
                 .collect();
             print(j, &rows);
         }
@@ -351,7 +427,8 @@ async fn dispatch(flow: &Flow, j: bool, cmd: Cmd) -> flowtap::Result<()> {
                 if !flowtap::wire::is_uuid(&id) {
                     return Err(Error::InvalidInput("a project id is a UUID".into()));
                 }
-                flow.ledger().set_setting("default_project", &id.to_lowercase())?;
+                flow.ledger()
+                    .set_setting("default_project", &id.to_lowercase())?;
                 print(j, &json!({ "default_project": id.to_lowercase() }));
             }
         },
@@ -361,7 +438,11 @@ async fn dispatch(flow: &Flow, j: bool, cmd: Cmd) -> flowtap::Result<()> {
         }
         Cmd::Upload { file, project } => {
             let project = flow.ensure_project(project.as_deref()).await?;
-            let ext = file.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+            let ext = file
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
             if ["mp4", "m4v", "mov", "3gp", "avi"].contains(&ext.as_str()) {
                 print(j, &flow.upload_video(&file, &project).await?);
             } else {
@@ -390,32 +471,85 @@ async fn dispatch(flow: &Flow, j: bool, cmd: Cmd) -> flowtap::Result<()> {
             generate(flow, j, req, g.dry_run).await?;
         }
         Cmd::R2v { g } => generate(flow, j, g.request(Mode::R2v)?, g.dry_run).await?,
-        Cmd::Upscale { source, scale, project, out } => {
-            let scale: Scale = scale.parse()?;
-            print(j, &flow.upscale(UpscaleRequest { source, scale, project, out }).await?);
+        Cmd::Image {
+            prompt,
+            references,
+            aspect,
+            count,
+            model,
+            size,
+            thinking,
+            project,
+            out,
+            dry_run,
+        } => {
+            let req = ImageRequest {
+                prompt,
+                references,
+                aspect: aspect.parse()?,
+                count,
+                model: model.parse()?,
+                size: size.parse()?,
+                thinking: thinking.parse()?,
+                project,
+                out,
+            };
+            if dry_run {
+                print(j, &flow.image_plan(&req).await?);
+            } else {
+                print(j, &flow.image(req).await?);
+            }
         }
-        Cmd::Download { source, project, out } => {
-            let p = flow.download(&source, project.as_deref(), out.as_deref()).await?;
+        Cmd::Upscale {
+            source,
+            scale,
+            project,
+            out,
+        } => {
+            let scale: Scale = scale.parse()?;
+            print(
+                j,
+                &flow
+                    .upscale(UpscaleRequest {
+                        source,
+                        scale,
+                        project,
+                        out,
+                    })
+                    .await?,
+            );
+        }
+        Cmd::Download {
+            source,
+            project,
+            out,
+        } => {
+            let p = flow
+                .download(&source, project.as_deref(), out.as_deref())
+                .await?;
             print(j, &json!({ "path": p }));
         }
         Cmd::Job(c) => match c {
             JobCmd::Status { id } => print(j, &flow.job(&id)?),
             JobCmd::List { limit } => print(j, &flow.jobs(limit)?),
             JobCmd::Events { id } => print(j, &flow.ledger().events(&id)?),
-            JobCmd::Resume { id, no_download } => match id {
-                Some(id) => print(j, &flow.resume_job(&id, !no_download, None).await?),
-                None => {
+            JobCmd::Resume { id, no_download } => {
+                if let Some(id) = id {
+                    print(j, &flow.resume_job(&id, !no_download, None).await?);
+                } else {
                     let all = flow.resume_all(!no_download).await;
                     let rows: Vec<_> = all
                         .into_iter()
                         .map(|(id, r)| match r {
                             Ok(v) => json!({ "job": id, "ok": true, "result": v }),
-                            Err(e) => json!({ "job": id, "ok": false, "error": e.to_json()["error"] }),
+                            Err(e) => {
+                                json!({ "job": id, "ok": false, "error": e.to_json()["error"] })
+                            }
                         })
                         .collect();
                     print(j, &rows);
                 }
-            },
+            }
         },
         Cmd::Ledger { limit } => {
             let cfg = flow.config();
@@ -431,10 +565,39 @@ async fn dispatch(flow: &Flow, j: bool, cmd: Cmd) -> flowtap::Result<()> {
                 }),
             );
         }
-        Cmd::Capture { project, let_through, timeout_s } => {
-            print(j, &flow.capture(&project, !let_through, Duration::from_secs(timeout_s)).await?);
+        Cmd::Capture {
+            project,
+            let_through,
+            auto,
+            clip,
+            references,
+            prompt,
+            timeout_s,
+        } => {
+            let timeout = Duration::from_secs(timeout_s);
+            let result = match (auto, clip, prompt) {
+                (true, Some(clip), Some(prompt)) => {
+                    let spec = flowtap::capture::AutoEdit {
+                        clip,
+                        references,
+                        prompt,
+                    };
+                    flow.capture_edit_auto(&project, &spec, timeout).await?
+                }
+                (true, _, _) => {
+                    return Err(Error::InvalidInput(
+                        "--auto needs --clip and --prompt".into(),
+                    ));
+                }
+                _ => flow.capture(&project, !let_through, timeout).await?,
+            };
+            print(j, &result);
         }
-        Cmd::RawRead { rpc, payload, source_path } => {
+        Cmd::RawRead {
+            rpc,
+            payload,
+            source_path,
+        } => {
             let payload: serde_json::Value = serde_json::from_str(&payload)?;
             print(j, &flow.raw_read(&rpc, payload, &source_path).await?);
         }
@@ -446,8 +609,12 @@ async fn dispatch(flow: &Flow, j: bool, cmd: Cmd) -> flowtap::Result<()> {
 }
 
 fn init_logging() {
-    let filter = tracing_subscriber::EnvFilter::try_from_env("FLOWTAP_LOG").unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).try_init();
+    let filter = tracing_subscriber::EnvFilter::try_from_env("FLOWTAP_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
 }
 
 #[tokio::main]
@@ -472,7 +639,11 @@ async fn main() {
             if json_mode {
                 println!("{}", e.to_json());
             } else {
-                eprintln!("error ({}): {}", e.kind(), flowtap::redact::redact(&e.to_string()));
+                eprintln!(
+                    "error ({}): {}",
+                    e.kind(),
+                    flowtap::redact::redact(&e.to_string())
+                );
                 eprintln!("charged: {:?}, next: {:?}", e.charged(), e.next_action());
             }
             std::process::exit(e.exit_code());
@@ -492,11 +663,109 @@ mod tests {
 
     #[test]
     fn edit_args_parse() {
-        let cli = Cli::try_parse_from(["flowtap", "--json", "edit", "a.mp4", "-p", "x", "--ref", "r.png", "--dry-run"]).unwrap();
-        let Cmd::Edit { source, g } = cli.cmd else { panic!() };
+        let cli = Cli::try_parse_from([
+            "flowtap",
+            "--json",
+            "edit",
+            "a.mp4",
+            "-p",
+            "x",
+            "--ref",
+            "r.png",
+            "--dry-run",
+        ])
+        .unwrap();
+        let Cmd::Edit { source, g } = cli.cmd else {
+            panic!()
+        };
         assert_eq!(source, "a.mp4");
         let req = g.request(Mode::Edit).unwrap();
         assert_eq!(req.references, vec!["r.png".to_string()]);
         assert!(g.dry_run);
+    }
+
+    #[test]
+    fn image_args_parse() {
+        let cli = Cli::try_parse_from([
+            "flowtap",
+            "image",
+            "-p",
+            "a cloth",
+            "--ref",
+            "a.jpg",
+            "--ref",
+            "b.jpg",
+            "--aspect",
+            "1:1",
+            "--count",
+            "2",
+            "--size",
+            "1k",
+            "--thinking",
+            "high",
+            "--dry-run",
+        ])
+        .unwrap();
+        let Cmd::Image {
+            references,
+            count,
+            dry_run,
+            aspect,
+            ..
+        } = cli.cmd
+        else {
+            panic!()
+        };
+        assert_eq!(references, vec!["a.jpg".to_string(), "b.jpg".to_string()]);
+        assert_eq!((count, dry_run, aspect.as_str()), (2, true, "1:1"));
+    }
+
+    #[test]
+    fn capture_auto_needs_a_clip_and_a_prompt_and_never_lets_through() {
+        let ok = Cli::try_parse_from([
+            "flowtap",
+            "capture",
+            "--project",
+            "P",
+            "--auto",
+            "--clip",
+            "c.mp4",
+            "-p",
+            "x",
+            "--ref",
+            "r.png",
+        ]);
+        assert!(ok.is_ok());
+        assert!(
+            Cli::try_parse_from(["flowtap", "capture", "--project", "P", "--auto", "-p", "x"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "flowtap",
+                "capture",
+                "--project",
+                "P",
+                "--auto",
+                "--clip",
+                "c.mp4"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "flowtap",
+                "capture",
+                "--project",
+                "P",
+                "--auto",
+                "--clip",
+                "c.mp4",
+                "-p",
+                "x",
+                "--let-through",
+            ])
+            .is_err()
+        );
     }
 }
