@@ -630,13 +630,13 @@ async fn watch_paused(
             .unwrap_or(false);
         let fail = json!({ "requestId": request_id, "errorReason": "Aborted" });
         let pass = json!({ "requestId": request_id });
-        let paused = Paused {
+        let request = Paused {
             decoded: &decoded,
             url_rpcids: &url_rpc,
             body: &body,
             has_post_data,
         };
-        match classify(&paused, policy) {
+        match classify(&request, policy) {
             Verdict::Pass => {
                 page.call("Fetch.continueRequest", pass).await?;
             }

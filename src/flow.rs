@@ -110,7 +110,7 @@ pub struct GenRequest {
     /// r2v / edit: reference images (local files or Flow media ids).
     #[serde(default)]
     pub references: Vec<String>,
-    /// Seconds (Omni 3-15). Edit: the source's length.
+    /// Seconds (Omni 3-15). Must be empty for edit (it lasts as long as its source).
     #[serde(default)]
     pub duration_s: Option<u32>,
     #[serde(default)]
@@ -1009,7 +1009,7 @@ impl Flow {
                 None
             }
         };
-        if !prepared.catalog_read {
+        if prepared.catalog_error.is_some() {
             blocked.push(format!(
                 "Flow's catalog could not be read, so the price is not confirmed: {}",
                 prepared.quote_source
@@ -1194,6 +1194,7 @@ impl Flow {
 
         // Price: Flow's catalog (when readable) and the per-second estimate; the higher wins.
         let estimate = models::estimate_credits(model, duration.unwrap_or(15), resolution);
+        let mut catalog_error = None;
         let (quote, quote_source) = match self.catalog().await {
             Ok(fams) => match models::catalog_price(&fams, &key, tier)? {
                 Some(p) if req.mode == Mode::Edit => (
@@ -1204,15 +1205,15 @@ impl Flow {
                 None => (estimate, "estimate (catalog lists no price)".into()),
             },
             Err(Error::Unsupported(m)) => return Err(Error::Unsupported(m)),
-            Err(e) => (
-                estimate,
-                format!(
+            Err(e) => {
+                let source = format!(
                     "estimate only: catalog unreadable ({})",
                     crate::redact::redact(&e.to_string())
-                ),
-            ),
+                );
+                catalog_error = Some(e);
+                (estimate, source)
+            }
         };
-        let catalog_read = !quote_source.starts_with("estimate only");
         let per_call_cap = req
             .max_credits
             .unwrap_or(self.cfg.spend.max_credits_per_call);
@@ -1241,7 +1242,7 @@ impl Flow {
             )
         });
         Ok(Prepared {
-            catalog_read,
+            catalog_error,
             model,
             resolution,
             aspect,
@@ -1270,11 +1271,10 @@ impl Flow {
             return self.reuse_done(j, req.download, req.out.as_deref()).await;
         }
         let mut p = self.prepare(&req).await?;
-        if !p.catalog_read {
-            return Err(Error::Unsupported(format!(
-                "refusing to spend without Flow's live price ({})",
-                p.quote_source
-            )));
+        // No spend without Flow's live price: the catalog's own error (session, network,
+        // rate limit...) says why.
+        if let Some(e) = p.catalog_error.take() {
+            return Err(e);
         }
         let template = std::mem::replace(&mut p.template, Err(Error::Config("taken".into())))?;
         if template.origin == Origin::Unverified && !req.allow_unverified_shape {
@@ -1334,22 +1334,8 @@ impl Flow {
         match outcome {
             Ok(r) => Ok(r),
             Err(e) => {
-                let state = match e.charged() {
-                    Charged::No => {
-                        let current = self.ledger.get(&job.id)?.map(|j| j.state);
-                        // Accepted and rendering (a later download hiccup): keep it resumable.
-                        if current == Some(State::Running) {
-                            State::Running
-                        } else {
-                            State::Refused
-                        }
-                    }
-                    Charged::Maybe => match &e {
-                        Error::GenerationFailed(_) => State::Failed,
-                        Error::Timeout { .. } => State::Running,
-                        _ => State::Indeterminate,
-                    },
-                };
+                let current = self.ledger.get(&job.id)?.map(|j| j.state);
+                let state = state_after_error(&e, current);
                 // Only while the row is still this call's (a lost claim means another call
                 // owns it now).
                 self.ledger.mark_claimed(&job, state, Some(&e))?;
@@ -1510,7 +1496,8 @@ impl Flow {
                 Ok(SubmitOutcome::Accepted) => {
                     let record = wire::submitted_record(&text, &tpl.rpc)?;
                     self.ledger
-                        .mark_running(&job.id, &record.workflow_id, &record.media_id)?;
+                        .mark_running(&job.id, &record.workflow_id, &record.media_id)
+                        .map_err(|e| accepted_unrecorded(&record.workflow_id, &e))?;
                     return Ok(record);
                 }
                 Ok(SubmitOutcome::Refused { code, reasons }) => {
@@ -1945,17 +1932,38 @@ impl Flow {
                 drop(slot);
                 return self.reuse_done(j, true, Some(&out)).await;
             }
+            Begin::AlreadySent(j)
+                if j.state == State::Submitting
+                    && j.workflow_id.is_none()
+                    && seconds_since(&j.updated_at) < 180 =>
+            {
+                return Err(Error::Busy(format!(
+                    "export job {} is being submitted right now (another call); check it again shortly",
+                    j.id
+                )));
+            }
             Begin::AlreadySent(j) => (j, true),
             Begin::Submit(j) => (j, false),
         };
         // An export Flow already holds (or one rendering) is reused, never resubmitted.
-        let (_, text) = self
+        let text = match self
             .read(
                 rpc::POLL,
                 payloads::poll(&derived),
                 &format!("/project/{project}"),
             )
-            .await?;
+            .await
+        {
+            Ok((_, text)) => text,
+            Err(e) => {
+                // Nothing was sent for a fresh job: release its planned row at once (no
+                // hour-long Busy, no day-cap reservation left behind).
+                if !sent_before {
+                    self.ledger.mark_claimed(&job, State::Refused, Some(&e))?;
+                }
+                return Err(e);
+            }
+        };
         let existing = wire::record_in_reply(&text, rpc::POLL, &derived).filter(|r| !r.is_stub());
         let record = match existing {
             Some(r) if r.is_failed() => {
@@ -2016,11 +2024,8 @@ impl Flow {
                 {
                     Ok(r) => r,
                     Err(e) => {
-                        let st = if e.charged() == Charged::No {
-                            State::Refused
-                        } else {
-                            State::Indeterminate
-                        };
+                        let current = self.ledger.get(&job.id)?.map(|j| j.state);
+                        let st = state_after_error(&e, current);
                         self.ledger.mark_claimed(&job, st, Some(&e))?;
                         return Err(e);
                     }
@@ -2136,7 +2141,9 @@ impl Flow {
                         re.find(&s).map(|m| m.as_str().to_string())
                     })
                     .unwrap_or_else(|| derived.to_string());
-                self.ledger.mark_running(&job.id, &id, media)?;
+                self.ledger
+                    .mark_running(&job.id, &id, media)
+                    .map_err(|e| accepted_unrecorded(&id, &e))?;
                 Ok(Record {
                     workflow_id: id,
                     project_id: project.into(),
@@ -2224,7 +2231,7 @@ impl Flow {
             .clone()
             .ok_or_else(|| Error::NotFound("job has no project".into()))?;
         match job.state {
-            State::Done => return Ok(JobResult::from_job(&job, true)),
+            State::Done => return self.reuse_done(job, download, out).await,
             State::Planned | State::Refused => {
                 return Err(Error::InvalidInput(format!(
                     "job {id} was never accepted by Flow; run the request again"
@@ -2341,8 +2348,8 @@ struct ExportTarget<'a> {
 
 /// Everything `prepare` resolved.
 struct Prepared {
-    /// Whether the price came from Flow's live catalog (a generation needs it).
-    catalog_read: bool,
+    /// Why Flow's live catalog could not be read (a generation refuses to spend then).
+    catalog_error: Option<Error>,
     model: Model,
     resolution: Resolution,
     aspect: Aspect,
@@ -2358,6 +2365,40 @@ struct Prepared {
     source: Option<Input>,
     start: Option<Input>,
     refs: Vec<Input>,
+}
+
+/// Flow accepted a submit but the ledger could not record it: the outcome is known to Flow
+/// only, so it is never treated as unbilled.
+fn accepted_unrecorded(workflow_id: &str, e: &Error) -> Error {
+    Error::Indeterminate {
+        detail: format!(
+            "Flow accepted the request ({workflow_id}) but the ledger could not record it ({}); never resend it",
+            crate::redact::redact(&e.to_string())
+        ),
+    }
+}
+
+/// The ledger state a failed generation ends in. A row whose request already left
+/// (`submitting`) only becomes `refused` when Flow's own reply refused it; any other
+/// unbilled-looking error there is `indeterminate`, never a retryable refusal.
+fn state_after_error(e: &Error, current: Option<State>) -> State {
+    match (e.charged(), current) {
+        (Charged::No, Some(State::Running)) => State::Running,
+        (Charged::No, Some(State::Submitting)) => match e {
+            Error::Rejected { .. }
+            | Error::Captcha { .. }
+            | Error::PolicyRefusal(_)
+            | Error::RateLimited { .. }
+            | Error::InsufficientCredits { .. } => State::Refused,
+            _ => State::Indeterminate,
+        },
+        (Charged::No, _) => State::Refused,
+        (Charged::Maybe, _) => match e {
+            Error::GenerationFailed(_) => State::Failed,
+            Error::Timeout { .. } => State::Running,
+            _ => State::Indeterminate,
+        },
+    }
 }
 
 /// How an error from sending a billed request reads: only a connection that never opened
@@ -2590,6 +2631,47 @@ mod tests {
             charged: Charged::Maybe,
         });
         assert_eq!(timeout.next_action(), crate::error::NextAction::Reconcile);
+    }
+
+    #[test]
+    fn a_sent_request_never_ends_refused_without_flows_word() {
+        let ledger = Error::Ledger("disk full".into());
+        // Before the send: a plain refusal, retryable.
+        assert_eq!(
+            state_after_error(&ledger, Some(State::Planned)),
+            State::Refused
+        );
+        // After the send: unknown, never retried.
+        assert_eq!(
+            state_after_error(&ledger, Some(State::Submitting)),
+            State::Indeterminate
+        );
+        let refused = Error::Rejected {
+            code: Some(3),
+            reasons: vec![],
+            detail: String::new(),
+            charged: Charged::No,
+        };
+        assert_eq!(
+            state_after_error(&refused, Some(State::Submitting)),
+            State::Refused
+        );
+        // Accepted but not recorded: may have been charged, so indeterminate.
+        let lost = accepted_unrecorded("W", &ledger);
+        assert_eq!(lost.charged(), Charged::Maybe);
+        assert_eq!(
+            state_after_error(&lost, Some(State::Submitting)),
+            State::Indeterminate
+        );
+        assert_eq!(
+            state_after_error(&ledger, Some(State::Running)),
+            State::Running
+        );
+        let failed = Error::GenerationFailed("x".into());
+        assert_eq!(
+            state_after_error(&failed, Some(State::Running)),
+            State::Failed
+        );
     }
 
     #[test]

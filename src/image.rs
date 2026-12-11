@@ -473,6 +473,10 @@ impl Flow {
     /// the tier is unknown, on every tier). Session, rate-limit, network and upload-terms
     /// problems come back as their own error kinds; nothing here is ever billed.
     pub async fn image(&self, req: ImageRequest) -> Result<ImageResult> {
+        self.image_inner(req).await.map_err(free_outcome)
+    }
+
+    async fn image_inner(&self, req: ImageRequest) -> Result<ImageResult> {
         validate(&req)?;
         let key = req.model.key();
         let tier = self.tier().await;
@@ -629,6 +633,29 @@ fn image_http_error(status: u16) -> Error {
             detail: format!("image generation answered HTTP {status}"),
             charged: Charged::No,
         },
+    }
+}
+
+/// Every error out of an image request is unbilled: the generation, the reference uploads
+/// and a project creation are all free, so no outcome there is "may have spent".
+fn free_outcome(e: Error) -> Error {
+    const FREE: &str = "images, uploads and projects are free: nothing was billed";
+    match e {
+        Error::WireFormat(d) => Error::Rejected {
+            code: None,
+            reasons: vec!["wire_format".into()],
+            detail: format!("Flow's reply was not understood ({d}); {FREE}"),
+            charged: Charged::No,
+        },
+        Error::Indeterminate { detail } => Error::Network {
+            detail: format!("{detail}; {FREE}"),
+            charged: Charged::No,
+        },
+        Error::Timeout { detail, .. } => Error::Timeout {
+            detail,
+            charged: Charged::No,
+        },
+        other => unbilled(other),
     }
 }
 
@@ -960,5 +987,33 @@ mod tests {
         write_atomic(&p, b"x").await.unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"x");
         assert!(!dotted.join("m.jpg.part").exists());
+    }
+
+    #[test]
+    fn no_image_error_reads_as_maybe_charged() {
+        let cases = [
+            Error::WireFormat("ogiZ0b: no reply frame".into()),
+            Error::Indeterminate {
+                detail: "image upload answered HTTP 500".into(),
+            },
+            Error::Timeout {
+                detail: "x".into(),
+                charged: Charged::Maybe,
+            },
+            Error::Network {
+                detail: "x".into(),
+                charged: Charged::Maybe,
+            },
+            Error::SessionExpired("x".into()),
+        ];
+        for e in cases {
+            let kind = e.kind();
+            let mapped = free_outcome(e);
+            assert_eq!(mapped.charged(), Charged::No, "{kind}");
+        }
+        assert!(matches!(
+            free_outcome(Error::SessionExpired("x".into())),
+            Error::SessionExpired(_)
+        ));
     }
 }

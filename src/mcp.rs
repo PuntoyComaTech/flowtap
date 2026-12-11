@@ -187,7 +187,8 @@ struct GenArg {
     references: Option<Vec<String>>,
     /// "omni-1.2-flash" (default) or "veo-3.1-lite".
     model: Option<String>,
-    /// Seconds, 3-15 (edit: defaults to the source's length).
+    /// Seconds, 3-15, for t2v/i2v/r2v. Not for edit: an edit lasts as long as its source and
+    /// is refused when a duration is given.
     duration_s: Option<u32>,
     /// "9:16" (default) or "16:9".
     aspect: Option<String>,

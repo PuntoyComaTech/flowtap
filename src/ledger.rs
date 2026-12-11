@@ -295,9 +295,10 @@ impl Ledger {
             std::fs::create_dir_all(dir)?;
         }
         let conn = Connection::open(path)?;
+        // Wait for other processes' locks from the first statement on (WAL switch included).
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
-        conn.busy_timeout(std::time::Duration::from_secs(10))?;
         migrate(&conn)?;
         Ok(Ledger {
             conn: Mutex::new(conn),
@@ -389,7 +390,7 @@ impl Ledger {
             "SELECT COALESCE(SUM(COALESCE(charged_credits, quoted_credits, 0)), 0) FROM jobs \
              WHERE day = ?1 AND idempotency_key != ?2 AND (\
                state IN ('submitting','running','done','failed','indeterminate') \
-               OR (state = 'planned' AND updated_at >= ?3))",
+               OR (state = 'planned' AND julianday(updated_at) >= julianday(?3)))",
             params![day, key, rfc3339_seconds_ago(STALE_PLANNED_S)],
             |r| r.get(0),
         )?;
@@ -402,9 +403,20 @@ impl Ledger {
             // Only a refused row, or a planned row its caller abandoned, is taken over.
             let n = tx.execute(
                 "UPDATE jobs SET state='planned', quoted_credits=?2, error_kind=NULL, error_detail=NULL, \
-                 day=?3, updated_at=?4, claim=?5 WHERE id=?1 AND state IN ('refused','planned') \
-                 AND updated_at=?6",
-                params![job.id, quote, day, now, claim, job.updated_at],
+                 day=?3, updated_at=?4, claim=?5, kind=?7, project_id=?8, model_key=?9, request_json=?10 \
+                 WHERE id=?1 AND state IN ('refused','planned') AND updated_at=?6",
+                params![
+                    job.id,
+                    quote,
+                    day,
+                    now,
+                    claim,
+                    job.updated_at,
+                    kind,
+                    project_id,
+                    model_key,
+                    req
+                ],
             )?;
             if n != 1 {
                 return Err(Error::Busy(format!(
@@ -439,7 +451,7 @@ impl Ledger {
         let now = now_rfc3339();
         let n = self.lock().execute(
             "UPDATE jobs SET state='submitting', attempts=attempts+1, balance_before=COALESCE(?2, balance_before), \
-             submitted_at=?3, updated_at=?3 WHERE id=?1 AND state='planned' AND claim IS ?4",
+             submitted_at=?3, updated_at=?3 WHERE id=?1 AND state='planned' AND claim = ?4",
             params![job.id, balance_before, now, job.claim],
         )?;
         if n != 1 {
@@ -487,7 +499,7 @@ impl Ledger {
             None => (None, None),
         };
         let n = self.lock().execute(
-            "UPDATE jobs SET state=?2, error_kind=?3, error_detail=?4, updated_at=?5 WHERE id=?1 AND claim IS ?6",
+            "UPDATE jobs SET state=?2, error_kind=?3, error_detail=?4, updated_at=?5 WHERE id=?1 AND claim = ?6",
             params![job.id, state.as_str(), kind, detail, now_rfc3339(), job.claim],
         )?;
         if n == 1 {
@@ -496,13 +508,14 @@ impl Ledger {
         Ok(())
     }
 
-    /// Re-open a job quoted at 0 credits (a free export Flow lost) so it can be sent again
-    /// with a fresh claim. Refused for anything quoted above 0.
+    /// Re-open a job quoted at 0 credits whose outcome was failed or unknown (a free export
+    /// Flow lost) so it can be sent again with a fresh claim. Refused for anything quoted
+    /// above 0 and for planned, submitting, running or done rows.
     pub fn reopen_free(&self, job: &Job) -> Result<Job> {
         let claim = uuid::Uuid::new_v4().to_string();
         let n = self.lock().execute(
             "UPDATE jobs SET state='planned', claim=?2, updated_at=?3 WHERE id=?1 \
-             AND COALESCE(quoted_credits, 0) = 0 AND state != 'planned'",
+             AND COALESCE(quoted_credits, 0) = 0 AND state IN ('indeterminate', 'failed')",
             params![job.id, claim, now_rfc3339()],
         )?;
         if n != 1 {
@@ -931,5 +944,84 @@ mod tests {
         // The old caller lost its claim and cannot send.
         assert!(l.mark_submitting(&job, None).is_err());
         l.mark_submitting(&again, None).unwrap();
+    }
+
+    #[test]
+    fn only_failed_or_unknown_free_jobs_reopen() {
+        let l = Ledger::in_memory().unwrap();
+        let Begin::Submit(job) = begin(&l, "free", 0).unwrap() else {
+            panic!()
+        };
+        // Planned, submitting, running, done: never re-opened.
+        assert!(l.reopen_free(&job).is_err());
+        l.mark_submitting(&job, None).unwrap();
+        assert!(l.reopen_free(&job).is_err());
+        l.mark_running(&job.id, "W", "M").unwrap();
+        assert!(l.reopen_free(&job).is_err());
+        for st in [State::Failed, State::Indeterminate] {
+            l.mark(&job.id, st, None).unwrap();
+            let again = l.reopen_free(&job).unwrap();
+            assert_eq!(again.state, State::Planned);
+            assert_ne!(again.claim, job.claim);
+            l.mark_submitting(&again, None).unwrap();
+        }
+        l.mark_done(&job.id, None, None).unwrap();
+        assert!(l.reopen_free(&job).is_err());
+        // A billed job never re-opens.
+        let Begin::Submit(paid) = begin(&l, "paid", 5).unwrap() else {
+            panic!()
+        };
+        l.mark_submitting(&paid, None).unwrap();
+        l.mark(&paid.id, State::Indeterminate, None).unwrap();
+        assert!(l.reopen_free(&paid).is_err());
+    }
+
+    #[test]
+    fn a_released_planned_row_is_free_again_at_once() {
+        let l = Ledger::in_memory().unwrap();
+        let Begin::Submit(job) = begin(&l, "r", 45).unwrap() else {
+            panic!()
+        };
+        // Held: the same key is busy and the cap is reserved (45 + 45 + 45 > 100).
+        assert!(matches!(begin(&l, "r", 45), Err(Error::Busy(_))));
+        assert!(matches!(begin(&l, "o1", 45), Ok(Begin::Submit(_))));
+        assert!(matches!(begin(&l, "o2", 45), Err(Error::SpendCap(_))));
+        // Nothing was sent: releasing it frees the key and the cap at once.
+        l.mark_claimed(&job, State::Refused, None).unwrap();
+        assert!(matches!(begin(&l, "o2", 45), Ok(Begin::Submit(_))));
+        assert!(matches!(begin(&l, "r", 5), Ok(Begin::Submit(_))));
+    }
+
+    #[test]
+    fn a_taken_over_row_describes_the_new_request() {
+        let l = Ledger::in_memory().unwrap();
+        let Begin::Submit(job) = begin(&l, "t", 5).unwrap() else {
+            panic!()
+        };
+        l.mark_claimed(&job, State::Refused, None).unwrap();
+        let req = json!({"prompt": "second try"});
+        let Begin::Submit(again) = l
+            .begin(
+                &NewJob {
+                    key: "t",
+                    kind: "t2v",
+                    project_id: Some("Q"),
+                    model_key: Some("k2"),
+                    request: &req,
+                    quote: Some(4),
+                },
+                50,
+                100,
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(again.id, job.id);
+        assert_eq!(again.kind, "t2v");
+        assert_eq!(again.project_id.as_deref(), Some("Q"));
+        assert_eq!(again.model_key.as_deref(), Some("k2"));
+        assert_eq!(again.request, req);
+        assert_eq!(again.quoted_credits, Some(4));
     }
 }

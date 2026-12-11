@@ -280,7 +280,7 @@ struct GenArgs {
     /// omni-1.2-flash (default) or veo-3.1-lite.
     #[arg(long)]
     model: Option<String>,
-    /// Seconds (Omni 3-15; edit: the source's length).
+    /// Seconds (Omni 3-15). Not for edit: an edit lasts as long as its source.
     #[arg(long)]
     duration: Option<u32>,
     /// 9:16 (default) or 16:9.
