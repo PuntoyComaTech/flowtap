@@ -18,7 +18,7 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [features]
-default = ["cli"]
+default = ["cli", "mcp"]
 cli = ["dep:clap", "dep:tracing-subscriber"]
 mcp = ["cli", "dep:rmcp"]
 
