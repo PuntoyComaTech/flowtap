@@ -850,8 +850,10 @@ impl Flow {
         let idem = req.idempotency_key.clone().unwrap_or_else(|| {
             idempotency_key(
                 req.mode.as_str(),
+                // Only an explicit project enters the key: the default project may be created
+                // on the first run, and a retry must find the same job.
                 &json!({
-                    "key": key, "prompt": req.prompt, "aspect": aspect.as_str(), "project": project,
+                    "key": key, "prompt": req.prompt, "aspect": aspect.as_str(), "project": req.project.as_deref().map(str::to_lowercase),
                     "source": source.as_ref().map(Input::key), "start": start.as_ref().map(Input::key),
                     "refs": refs.iter().map(Input::key).collect::<Vec<_>>(), "duration": duration,
                 }),
@@ -1369,6 +1371,9 @@ impl Flow {
             State::Planned | State::Refused => {
                 return Err(Error::InvalidInput(format!("job {id} was never accepted by Flow; run the request again")));
             }
+            State::Submitting if job.workflow_id.is_none() && seconds_since(&job.updated_at) < 180 => {
+                return Err(Error::Busy(format!("job {id} is being submitted right now (another call); check it again shortly")));
+            }
             _ => {}
         }
         let workflow = match &job.workflow_id {
@@ -1474,6 +1479,12 @@ fn after_send(e: Error) -> Error {
         e @ (Error::NoSession(_) | Error::SessionExpired(_)) => e,
         other => Error::Indeterminate { detail: crate::redact::redact(&other.to_string()) },
     }
+}
+
+fn seconds_since(rfc3339: &str) -> i64 {
+    time::OffsetDateTime::parse(rfc3339, &time::format_description::well_known::Rfc3339)
+        .map(|t| (time::OffsetDateTime::now_utc() - t).whole_seconds())
+        .unwrap_or(i64::MAX)
 }
 
 fn check_uuid(s: &str, what: &str) -> Result<()> {
