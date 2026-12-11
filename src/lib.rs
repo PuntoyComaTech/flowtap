@@ -9,6 +9,8 @@
 //!
 //! The library entry point is [`Flow`].
 
+pub mod browser;
+pub mod cdp;
 pub mod config;
 pub mod cookies;
 pub mod error;
