@@ -12,15 +12,27 @@ publish = false
 name = "flowtap"
 path = "src/lib.rs"
 
+[[bin]]
+name = "flowtap"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+cli = ["dep:clap", "dep:tracing-subscriber"]
+mcp = ["cli", "dep:rmcp"]
+
 [dependencies]
 aes = "0.9"
 base64 = "0.23"
 cbc = { version = "0.2", features = ["alloc"] }
+clap = { version = "4.6", features = ["derive", "env"], optional = true }
 directories = "6"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json"] }
+rmcp = { version = "3.13", features = ["server", "transport-io", "macros"], optional = true }
 rusqlite = { version = "0.43", features = ["bundled"] }
 secret-service = { version = "6", default-features = false, features = ["rt-tokio", "crypto-rust"] }
 serde = { version = "1", features = ["derive"] }
@@ -35,6 +47,7 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "process", 
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
 toml = "1.2"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"], optional = true }
 url = "2.5"
 uuid = { version = "1", features = ["v4"] }
 
