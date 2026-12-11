@@ -507,7 +507,6 @@ dependencies = [
  "clap",
  "directories",
  "futures-util",
- "hmac",
  "pbkdf2",
  "regex",
  "reqwest",
