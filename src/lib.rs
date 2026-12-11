@@ -15,7 +15,11 @@ pub mod config;
 pub mod cookies;
 pub mod error;
 pub mod keystore;
+pub mod models;
+pub mod payloads;
 pub mod redact;
+pub mod template;
+pub mod wire;
 
 pub use config::Config;
 pub use error::{Charged, Error, NextAction, Result};
