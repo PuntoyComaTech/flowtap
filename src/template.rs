@@ -78,8 +78,15 @@ pub const SOURCE_FPS: f64 = 30.0;
 /// The last frame index Flow sends for a source of `length`.
 #[must_use]
 pub fn source_end_frame(length: (u64, u32)) -> u64 {
-    let secs = length.0 as f64 + f64::from(length.1) / 1e9;
-    (secs * SOURCE_FPS).round() as u64
+    // Clip lengths are seconds to minutes: exact in f64, and the result is a small
+    // non-negative frame count.
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    let frames = ((length.0 as f64 + f64::from(length.1) / 1e9) * SOURCE_FPS).round() as u64;
+    frames
 }
 
 fn ctx() -> Value {
@@ -103,6 +110,7 @@ fn prompt_doc() -> Value {
 }
 
 /// The built-in template for `(mode, model)`, if any.
+#[must_use]
 pub fn builtin(mode: Mode, model: Model) -> Option<Template> {
     let ids = json!([null, null, null, null, "{{UUID1}}", "{{UUID2}}"]);
     match (mode, model) {
@@ -163,6 +171,7 @@ pub fn builtin(mode: Mode, model: Model) -> Option<Template> {
 }
 
 /// File name of the captured template for `(mode, model)`.
+#[must_use]
 pub fn file_name(mode: Mode, model: Model) -> String {
     let m = match model {
         Model::Omni12Flash => "omni",
@@ -213,6 +222,7 @@ impl Template {
     }
 
     /// Render the `source-path`.
+    #[must_use]
     pub fn render_source_path(&self, vars: &Vars) -> String {
         self.source_path
             .replace("{{PROJECT}}", &vars.project)
@@ -344,6 +354,7 @@ pub struct KnownIds {
 /// reference image ids (from the project listing), other UUIDs (fresh client ids). The int
 /// right after the model key is the aspect slot; a one-int list at the end of an item is the
 /// duration.
+#[must_use]
 pub fn templatize(payload: &Value, known: &KnownIds) -> (Value, TemplatizeReport) {
     let mut strings = Vec::new();
     collect_strings(payload, &mut strings);
@@ -376,6 +387,8 @@ pub fn templatize(payload: &Value, known: &KnownIds) -> (Value, TemplatizeReport
 }
 
 /// What [`templatize`] recognised.
+// A plain report of independent yes/no findings, printed as JSON; not a state machine.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct TemplatizeReport {
     pub prompt_found: bool,
@@ -499,7 +512,6 @@ fn templ_node(
 
 /// If `v` contains exactly one `{{REFn}}` placeholder, the node with it written as `{{REF}}`.
 fn ref_only_variant(v: &Value) -> Option<Value> {
-    let mut count = 0;
     fn rewrite(v: &Value, count: &mut usize) -> Value {
         match v {
             Value::String(s) if s.starts_with("{{REF") && s.ends_with("}}") && s != "{{REF}}" => {
@@ -510,6 +522,7 @@ fn ref_only_variant(v: &Value) -> Option<Value> {
             other => other.clone(),
         }
     }
+    let mut count = 0;
     let out = rewrite(v, &mut count);
     (count == 1).then_some(out)
 }

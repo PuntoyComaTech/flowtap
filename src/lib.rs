@@ -9,6 +9,11 @@
 //!
 //! The library entry point is [`Flow`].
 
+// Every fallible function returns the one crate error type, [`Error`], whose variants are
+// documented in `error.rs` together with whether credits may have been spent and the next
+// step; repeating that in an `# Errors` section on each function would add nothing.
+#![allow(clippy::missing_errors_doc)]
+
 pub mod browser;
 pub mod capture;
 pub mod cdp;

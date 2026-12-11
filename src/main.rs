@@ -177,7 +177,7 @@ enum Cmd {
     },
     /// Send one free read RPC and print its reply frame (debugging; read RPCs only).
     RawRead {
-        /// nzlxg, HTrJv, UpteDb, Zzl0ze, ngNC2, jwpduf or as29s.
+        /// nzlxg, `HTrJv`, `UpteDb`, Zzl0ze, ngNC2, jwpduf or as29s.
         rpc: String,
         /// The JSON payload.
         payload: String,
@@ -381,6 +381,8 @@ async fn run(cli: Cli) -> flowtap::Result<()> {
     result
 }
 
+// One match arm per CLI command; splitting it would only move the arms around.
+#[allow(clippy::too_many_lines)]
 async fn dispatch(flow: &Flow, j: bool, cmd: Cmd) -> flowtap::Result<()> {
     match cmd {
         Cmd::Session(s) => match s {
@@ -531,9 +533,10 @@ async fn dispatch(flow: &Flow, j: bool, cmd: Cmd) -> flowtap::Result<()> {
             JobCmd::Status { id } => print(j, &flow.job(&id)?),
             JobCmd::List { limit } => print(j, &flow.jobs(limit)?),
             JobCmd::Events { id } => print(j, &flow.ledger().events(&id)?),
-            JobCmd::Resume { id, no_download } => match id {
-                Some(id) => print(j, &flow.resume_job(&id, !no_download, None).await?),
-                None => {
+            JobCmd::Resume { id, no_download } => {
+                if let Some(id) = id {
+                    print(j, &flow.resume_job(&id, !no_download, None).await?);
+                } else {
                     let all = flow.resume_all(!no_download).await;
                     let rows: Vec<_> = all
                         .into_iter()
@@ -546,7 +549,7 @@ async fn dispatch(flow: &Flow, j: bool, cmd: Cmd) -> flowtap::Result<()> {
                         .collect();
                     print(j, &rows);
                 }
-            },
+            }
         },
         Cmd::Ledger { limit } => {
             let cfg = flow.config();

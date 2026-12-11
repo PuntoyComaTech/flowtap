@@ -160,6 +160,7 @@ impl GenRequest {
         }
     }
     /// Edit `source` (file or media id) with `prompt`.
+    #[must_use]
     pub fn edit(source: &str, prompt: &str) -> Self {
         GenRequest {
             source_video: Some(source.into()),
@@ -167,6 +168,7 @@ impl GenRequest {
         }
     }
     /// Text to video.
+    #[must_use]
     pub fn t2v(prompt: &str, duration_s: u32) -> Self {
         GenRequest {
             duration_s: Some(duration_s),
@@ -174,6 +176,7 @@ impl GenRequest {
         }
     }
     /// Image to video.
+    #[must_use]
     pub fn i2v(start_image: &str, prompt: &str, duration_s: u32) -> Self {
         GenRequest {
             start_image: Some(start_image.into()),
@@ -182,6 +185,7 @@ impl GenRequest {
         }
     }
     /// Reference images to video.
+    #[must_use]
     pub fn r2v(references: Vec<String>, prompt: &str, duration_s: u32) -> Self {
         GenRequest {
             references,
@@ -296,7 +300,7 @@ const SESSION_HINT: &str =
 impl Flow {
     /// Open the client. The browser starts on first use.
     pub async fn open(cfg: Config) -> Result<Self> {
-        std::fs::create_dir_all(&cfg.data_dir)?;
+        tokio::fs::create_dir_all(&cfg.data_dir).await?;
         let ledger = Arc::new(Ledger::open(&cfg.ledger_path())?);
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -695,8 +699,8 @@ impl Flow {
             .get(2)
             .copied()
             .flatten()
+            .and_then(|t| u8::try_from(t).ok())
             .filter(|t| (1..=3).contains(t))
-            .map(|t| t as u8)
     }
 
     /// Flow's model catalog with prices (free; cached for 10 minutes).
@@ -1029,6 +1033,9 @@ impl Flow {
         })
     }
 
+    // One linear sequence of steps with early returns; splitting it would scatter the
+    // ledger state transitions it keeps in order.
+    #[allow(clippy::too_many_lines)]
     async fn prepare(&self, req: &GenRequest) -> Result<Prepared> {
         let model = req.model.unwrap_or(Model::Omni12Flash);
         if req.prompt.trim().is_empty() {
@@ -1109,7 +1116,7 @@ impl Flow {
         let duration = match req.mode {
             Mode::Edit => req
                 .duration_s
-                .or(src_info.map(|i| i.duration_s.round().clamp(1.0, 60.0) as u32)),
+                .or(src_info.map(|i| whole_seconds(i.duration_s))),
             _ if model == Model::Veo31Lite => None,
             _ => Some(
                 req.duration_s
@@ -1439,7 +1446,6 @@ impl Flow {
                     self.ledger.mark(&job.id, State::Planned, None)?;
                     drop(guard);
                     self.relaunch(Visibility::Headless).await?;
-                    continue;
                 }
                 Err(e) => return Err(e),
             }
@@ -1571,6 +1577,8 @@ impl Flow {
     }
 
     async fn fetch_media(&self, url: &str, out: &Path, expected: Option<u64>) -> Result<PathBuf> {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
         if !wire::is_allowed_media_host(url) {
             return Err(Error::WireFormat(
                 "refusing a media URL outside Google's hosts".into(),
@@ -1598,8 +1606,6 @@ impl Flow {
         let mut file = tokio::fs::File::create(&tmp).await?;
         let mut stream = resp.bytes_stream();
         let mut written: u64 = 0;
-        use futures_util::StreamExt;
-        use tokio::io::AsyncWriteExt;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| Error::Network {
                 detail: format!("download: {e}"),
@@ -1680,12 +1686,15 @@ impl Flow {
         check_uuid(source, "media id")?;
         let project = self.ensure_project(project).await?;
         let item = self.find_media(&project, source).await?;
-        let path = out.map(Path::to_path_buf).unwrap_or_else(|| {
-            self.cfg
-                .defaults
-                .download_dir
-                .join(format!("{}.mp4", item.media_id))
-        });
+        let path = out.map_or_else(
+            || {
+                self.cfg
+                    .defaults
+                    .download_dir
+                    .join(format!("{}.mp4", item.media_id))
+            },
+            Path::to_path_buf,
+        );
         self.download_workflow(&item.workflow_id, &project, &path, item.size_bytes)
             .await
     }
@@ -1693,6 +1702,9 @@ impl Flow {
     // ----- upscale -------------------------------------------------------------------
 
     /// Upscale / export a clip (1080p and 720p are free; 4K is billed and capped).
+    // One linear sequence of steps with early returns; splitting it would scatter the
+    // ledger state transitions it keeps in order.
+    #[allow(clippy::too_many_lines)]
     pub async fn upscale(&self, req: UpscaleRequest) -> Result<JobResult> {
         // Resolve the clip.
         let (project, media, workflow, aspect_slot) =
@@ -1791,8 +1803,7 @@ impl Flow {
             {
                 return Ok(JobResult::from_job(&j, true));
             }
-            Begin::AlreadyDone(j) | Begin::AlreadySent(j) => j,
-            Begin::Submit(j) => j,
+            Begin::AlreadyDone(j) | Begin::AlreadySent(j) | Begin::Submit(j) => j,
         };
         // An export Flow already holds (or one rendering) is reused, never resubmitted.
         let (_, text) = self
@@ -2057,13 +2068,12 @@ impl Flow {
         }
         let workflow = match &job.workflow_id {
             Some(w) => w.clone(),
-            None => match self.reconcile(&job).await? {
-                Some(r) => {
+            None => {
+                if let Some(r) = self.reconcile(&job).await? {
                     self.ledger
                         .mark_running(&job.id, &r.workflow_id, &r.media_id)?;
                     r.workflow_id
-                }
-                None => {
+                } else {
                     let e = Error::Indeterminate {
                         detail: format!(
                             "job {id}: no matching clip in project {project}; check Flow before running it again"
@@ -2072,7 +2082,7 @@ impl Flow {
                     self.ledger.mark(&job.id, State::Indeterminate, Some(&e))?;
                     return Err(e);
                 }
-            },
+            }
         };
         let job = self.job(id)?;
         let record = Record {
@@ -2122,8 +2132,7 @@ impl Flow {
             .and_then(|s| {
                 time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
             })
-            .map(|t| t.unix_timestamp() - 120)
-            .unwrap_or(0);
+            .map_or(0, |t| t.unix_timestamp() - 120);
         let prompt = job.request.get("prompt").and_then(Value::as_str);
         let found = wire::find_records(&frame).into_iter().find(|r| {
             r.model_key == job.model_key
@@ -2185,17 +2194,28 @@ fn after_send(e: Error) -> Error {
 
 /// Seconds as Flow's `[seconds, nanos]` pair, rounded to the millisecond (6.1 s -> (6, 100000000)).
 fn split_seconds(secs: f64) -> (u64, u32) {
-    let ms = (secs.max(0.0) * 1000.0).round() as u64;
+    // Clip lengths are seconds to minutes: the cast is exact after the clamp and round.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let ms = (secs.clamp(0.0, 86_400.0) * 1000.0).round() as u64;
     (
         ms / 1000,
         u32::try_from((ms % 1000) * 1_000_000).unwrap_or(0),
     )
 }
 
+/// A clip length in whole seconds, 1-60 (what the edit key and quote are priced on).
+fn whole_seconds(secs: f64) -> u32 {
+    // Clamped to 1-60 first, so the cast is exact.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let s = secs.round().clamp(1.0, 60.0) as u32;
+    s
+}
+
 fn seconds_since(rfc3339: &str) -> i64 {
     time::OffsetDateTime::parse(rfc3339, &time::format_description::well_known::Rfc3339)
-        .map(|t| (time::OffsetDateTime::now_utc() - t).whole_seconds())
-        .unwrap_or(i64::MAX)
+        .map_or(i64::MAX, |t| {
+            (time::OffsetDateTime::now_utc() - t).whole_seconds()
+        })
 }
 
 fn check_uuid(s: &str, what: &str) -> Result<()> {
@@ -2231,7 +2251,7 @@ pub fn parse_credits(frame: &Value) -> Result<Credits> {
         .collect();
     match frame.get(0) {
         Some(Value::Number(n)) => Ok(Credits {
-            credits: n.as_u64().unwrap_or(0) as u32,
+            credits: n.as_u64().and_then(|c| u32::try_from(c).ok()).unwrap_or(0),
             refresh_at,
             refresh_at_rfc3339,
             plan_codes,
@@ -2259,7 +2279,7 @@ pub fn parse_credits(frame: &Value) -> Result<Credits> {
 pub fn parse_media(frame: &Value) -> Vec<MediaItem> {
     // Slot 1: items `[item id, _, _, [caption, ts, archived, _, current workflow, ...], project]`.
     let mut current: std::collections::HashMap<String, (Option<String>, Option<String>)> =
-        Default::default();
+        std::collections::HashMap::default();
     for item in frame.get(1).and_then(Value::as_array).into_iter().flatten() {
         if let Some(id) = item.get(0).and_then(Value::as_str) {
             let caption = wire::at(item, &[3, 0])
@@ -2406,22 +2426,22 @@ mod tests {
     #[test]
     fn credits_shapes() {
         assert_eq!(
-            parse_credits(&json!([50, 3, 8, 1, null, 50, [1765400000]]))
+            parse_credits(&json!([50, 3, 8, 1, null, 50, [1_765_400_000]]))
                 .unwrap()
                 .credits,
             50
         );
         assert_eq!(
-            parse_credits(&json!([null, 1, 2, 2, null, null, [1765400000]]))
+            parse_credits(&json!([null, 1, 2, 2, null, null, [1_765_400_000]]))
                 .unwrap()
                 .credits,
             0
         );
         assert_eq!(
-            parse_credits(&json!([null, 1, 2, 2, null, null, [1765400000]]))
+            parse_credits(&json!([null, 1, 2, 2, null, null, [1_765_400_000]]))
                 .unwrap()
                 .refresh_at,
-            Some(1765400000)
+            Some(1_765_400_000)
         );
         // The renewal date as measured live on 2026-12-11 (the plan renews on 2026-12-20).
         let live = parse_credits(&json!([1050, 1, 2, 2, null, 1050, [1_797_811_833]])).unwrap();

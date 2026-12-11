@@ -1,4 +1,4 @@
-//! A small Chrome DevTools Protocol client over one WebSocket.
+//! A small Chrome `DevTools` Protocol client over one WebSocket.
 //!
 //! flowtap needs a handful of domains (Target, Page, Runtime, Network, Storage, Fetch, DOM),
 //! so it speaks the JSON protocol directly instead of pulling a generated binding. Sessions
@@ -125,11 +125,13 @@ impl Cdp {
     }
 
     /// Whether the socket closed.
+    #[must_use]
     pub fn is_closed(&self) -> bool {
         self.inner.closed.load(Ordering::SeqCst)
     }
 
     /// Subscribe to events (subscribe before issuing the command that causes them).
+    #[must_use]
     pub fn events(&self) -> broadcast::Receiver<Event> {
         self.inner.events.subscribe()
     }
@@ -205,7 +207,7 @@ impl Cdp {
                         return Ok(ev.params);
                     }
                 }
-                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
                 Ok(Err(broadcast::error::RecvError::Closed)) => {
                     return Err(Error::Browser("DevTools connection closed".into()));
                 }

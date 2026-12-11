@@ -1,4 +1,4 @@
-//! Secret Service (libsecret / gnome-keyring / KWallet bridge) access.
+//! Secret Service (libsecret / gnome-keyring / `KWallet` bridge) access.
 //!
 //! Two uses:
 //! * read a Chromium-family browser's safe-storage password (`chrome_libsecret_os_crypt_password_v2`

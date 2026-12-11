@@ -35,6 +35,7 @@ pub enum State {
 }
 
 impl State {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             State::Planned => "planned",
@@ -59,6 +60,7 @@ impl State {
         })
     }
     /// States in which credits may have been spent.
+    #[must_use]
     pub fn may_have_spent(self) -> bool {
         matches!(
             self,
@@ -66,6 +68,7 @@ impl State {
         )
     }
     /// States that must never be submitted again.
+    #[must_use]
     pub fn is_sent(self) -> bool {
         self.may_have_spent()
     }
@@ -182,6 +185,7 @@ CREATE TABLE IF NOT EXISTS settings (
 ";
 
 /// Now as RFC 3339 UTC.
+#[must_use]
 pub fn now_rfc3339() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
@@ -189,6 +193,7 @@ pub fn now_rfc3339() -> String {
 }
 
 /// Today's local date (the day a cap counts against).
+#[must_use]
 pub fn today() -> String {
     let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
     now.format(&time::macros::format_description!("[year]-[month]-[day]"))
@@ -196,18 +201,25 @@ pub fn today() -> String {
 }
 
 /// A stable idempotency key for a request (SHA-256 of its canonical JSON).
+#[must_use]
 pub fn idempotency_key(kind: &str, request: &serde_json::Value) -> String {
     let canon = serde_json::to_string(&(kind, request)).unwrap_or_default();
     let digest = Sha256::digest(canon.as_bytes());
-    digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
+    hex(digest.iter().take(16))
 }
 
 /// SHA-256 of a file's bytes, hex.
+#[must_use]
 pub fn file_sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex(Sha256::digest(bytes).iter())
+}
+
+fn hex<'a>(bytes: impl Iterator<Item = &'a u8>) -> String {
+    use std::fmt::Write;
+    bytes.fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
 }
 
 fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
@@ -221,7 +233,9 @@ fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         project_id: r.get("project_id")?,
         model_key: r.get("model_key")?,
         request: serde_json::from_str(&req).unwrap_or(serde_json::Value::Null),
-        quoted_credits: r.get::<_, Option<i64>>("quoted_credits")?.map(|v| v as u32),
+        quoted_credits: r
+            .get::<_, Option<i64>>("quoted_credits")?
+            .and_then(|v| u32::try_from(v).ok()),
         charged_credits: r.get("charged_credits")?,
         balance_before: r.get("balance_before")?,
         balance_after: r.get("balance_after")?,
@@ -263,7 +277,9 @@ impl Ledger {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.conn.lock().unwrap_or_else(|p| p.into_inner())
+        self.conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Credits possibly spent today: charged where measured, else quoted.
@@ -323,24 +339,21 @@ impl Ledger {
                 |r| r.get(0),
             )
             .optional()?;
-        let id = match existing {
-            Some(id) => {
-                conn.execute(
-                    "UPDATE jobs SET state='planned', quoted_credits=?2, error_kind=NULL, error_detail=NULL, \
-                     day=?3, updated_at=?4 WHERE id=?1",
-                    params![id, quote, today(), now],
-                )?;
-                id
-            }
-            None => {
-                let id = uuid::Uuid::new_v4().to_string();
-                conn.execute(
-                    "INSERT INTO jobs (id, idempotency_key, kind, state, project_id, model_key, request_json, \
-                     quoted_credits, day, created_at, updated_at) VALUES (?1,?2,?3,'planned',?4,?5,?6,?7,?8,?9,?9)",
-                    params![id, key, kind, project_id, model_key, req, quote, today(), now],
-                )?;
-                id
-            }
+        let id = if let Some(id) = existing {
+            conn.execute(
+                "UPDATE jobs SET state='planned', quoted_credits=?2, error_kind=NULL, error_detail=NULL, \
+                 day=?3, updated_at=?4 WHERE id=?1",
+                params![id, quote, today(), now],
+            )?;
+            id
+        } else {
+            let id = uuid::Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO jobs (id, idempotency_key, kind, state, project_id, model_key, request_json, \
+                 quoted_credits, day, created_at, updated_at) VALUES (?1,?2,?3,'planned',?4,?5,?6,?7,?8,?9,?9)",
+                params![id, key, kind, project_id, model_key, req, quote, today(), now],
+            )?;
+            id
         };
         drop(conn);
         self.event(&id, "planned", None)?;
@@ -647,7 +660,14 @@ mod tests {
             Some(("M1".into(), None))
         );
         assert_eq!(l.upload_lookup("sha", "Q").unwrap(), None);
-        assert!(!l.events(&j.id).unwrap().is_empty());
+        assert_ne!(
+            l.events(&j.id).unwrap(),
+            [] as [(
+                std::string::String,
+                std::string::String,
+                std::option::Option<std::string::String>
+            ); 0]
+        );
     }
 
     #[test]

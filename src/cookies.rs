@@ -48,6 +48,7 @@ impl SameSite {
     }
 
     /// The CDP enum value, if any.
+    #[must_use]
     pub fn cdp(self) -> Option<&'static str> {
         match self {
             SameSite::None => Some("None"),
@@ -75,17 +76,20 @@ pub struct Cookie {
 
 impl Cookie {
     /// Whether the cookie has expired at `now` (unix seconds).
+    #[must_use]
     pub fn is_expired(&self, now: i64) -> bool {
         matches!(self.expires, Some(t) if t <= now)
     }
 
     /// Whether a browser would send this cookie to `host`.
+    #[must_use]
     pub fn matches_host(&self, host: &str) -> bool {
         domain_matches(&self.host_key, host)
     }
 }
 
 /// Cookie domain matching (RFC 6265 5.1.3), with Chromium's leading-dot convention.
+#[must_use]
 pub fn domain_matches(host_key: &str, host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     match host_key.strip_prefix('.') {
@@ -95,6 +99,7 @@ pub fn domain_matches(host_key: &str, host: &str) -> bool {
 }
 
 /// The cookie domains a Flow session needs. Only these are imported or sent anywhere.
+#[must_use]
 pub fn is_flow_session_domain(host_key: &str) -> bool {
     matches!(
         host_key,
@@ -111,6 +116,7 @@ pub fn is_flow_session_domain(host_key: &str) -> bool {
 
 /// Whether `cookies` hold a Google sign-in (an unexpired `SID` or `__Secure-1PSID` on
 /// `.google.com`).
+#[must_use]
 pub fn has_google_signin(cookies: &[Cookie], now: i64) -> bool {
     cookies.iter().any(|c| {
         c.host_key == ".google.com"
@@ -120,6 +126,7 @@ pub fn has_google_signin(cookies: &[Cookie], now: i64) -> bool {
 }
 
 /// Derive the AES key from a safe-storage password.
+#[must_use]
 pub fn derive_key(password: &[u8]) -> [u8; 16] {
     let mut key = [0u8; 16];
     pbkdf2::pbkdf2_hmac::<sha1::Sha1>(password, SALT, 1, &mut key);
@@ -134,6 +141,7 @@ pub struct Keys {
 
 impl Keys {
     /// Keys for a store whose `v11` password is `password` (or none).
+    #[must_use]
     pub fn new(password: Option<&Secret>) -> Self {
         Keys {
             v10: derive_key(b"peanuts"),
@@ -200,6 +208,7 @@ pub fn decrypt_value(
 
 /// Encrypt a value the way Chromium does (tests and round-trips only).
 #[cfg(test)]
+#[must_use]
 pub fn encrypt_value(
     plain: &str,
     host_key: &str,
@@ -311,14 +320,11 @@ impl Snapshot {
             }
             let value = if enc.is_empty() {
                 plain
+            } else if let Ok(v) = decrypt_value(&enc, &host_key, version, keys) {
+                v
             } else {
-                match decrypt_value(&enc, &host_key, version, keys) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        failed += 1;
-                        continue;
-                    }
-                }
+                failed += 1;
+                continue;
             };
             out.push(Cookie {
                 name,
@@ -341,6 +347,7 @@ pub fn read_flow_cookies(db: &Path, keys: &Keys) -> Result<(Vec<Cookie>, usize)>
 }
 
 /// T3 Code keeps one Electron partition per preview; return every `Cookies` DB it has.
+#[must_use]
 pub fn t3code_cookie_dbs(t3_dir: &Path) -> Vec<PathBuf> {
     let mut dbs = Vec::new();
     if let Ok(entries) = std::fs::read_dir(t3_dir.join("Partitions")) {
@@ -360,11 +367,11 @@ pub fn t3code_cookie_dbs(t3_dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Unix time now.
+#[must_use]
 pub fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 #[cfg(test)]
@@ -375,7 +382,11 @@ mod tests {
     fn known_key_derivation() {
         // PBKDF2-HMAC-SHA1("peanuts", "saltysalt", 1, 16): Chromium's fixed v10 key on Linux.
         let k = derive_key(b"peanuts");
-        let hex: String = k.iter().map(|b| format!("{b:02x}")).collect();
+        let hex: String = k.iter().fold(String::new(), |mut s, b| {
+            use std::fmt::Write;
+            let _ = write!(s, "{b:02x}");
+            s
+        });
         assert_eq!(hex, "fd621fe5a2b402539dfa147ca9272778");
     }
 

@@ -4,6 +4,10 @@
 //! are left out and `upscale` refuses the billed 4K scale. `image` stays: it refuses any model
 //! Flow's live catalog does not price at 0 credits.
 
+// rmcp's `tool_handler` macro generates an async method with no await in it; the lint cannot
+// be scoped to the generated item, so it is allowed for this module.
+#![allow(clippy::unused_async_trait_impl)]
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -42,12 +46,15 @@ impl Drop for CallGuard {
     }
 }
 
+// The helpers return the tool handlers' own type so a handler can `return fail(..)`.
+#[allow(clippy::unnecessary_wraps)]
 fn ok<T: Serialize>(v: &T) -> Result<CallToolResult, ErrorData> {
     let text =
         serde_json::to_string_pretty(&json!({ "ok": true, "result": v })).unwrap_or_default();
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
 }
 
+#[allow(clippy::unnecessary_wraps)]
 fn fail(e: &flowtap::Error) -> Result<CallToolResult, ErrorData> {
     Ok(CallToolResult::error(vec![ContentBlock::text(
         e.to_json().to_string(),
@@ -77,7 +84,7 @@ struct TitleArg {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FilterArg {
-    /// Only model keys containing this text (e.g. "macaron_cookie_edit").
+    /// Only model keys containing this text (e.g. "`macaron_cookie_edit`").
     filter: Option<String>,
 }
 
@@ -527,19 +534,18 @@ impl Server {
         Parameters(a): Parameters<ResumeArg>,
     ) -> Result<CallToolResult, ErrorData> {
         let _g = self.enter().await;
-        match a.id {
-            Some(id) => done(self.flow.resume_job(&id, true, None).await),
-            None => {
-                let all = self.flow.resume_all(true).await;
-                let rows: Vec<_> = all
-                    .into_iter()
-                    .map(|(id, r)| match r {
-                        Ok(v) => json!({ "job": id, "ok": true, "result": v }),
-                        Err(e) => json!({ "job": id, "ok": false, "error": e.to_json()["error"] }),
-                    })
-                    .collect();
-                ok(&rows)
-            }
+        if let Some(id) = a.id {
+            done(self.flow.resume_job(&id, true, None).await)
+        } else {
+            let all = self.flow.resume_all(true).await;
+            let rows: Vec<_> = all
+                .into_iter()
+                .map(|(id, r)| match r {
+                    Ok(v) => json!({ "job": id, "ok": true, "result": v }),
+                    Err(e) => json!({ "job": id, "ok": false, "error": e.to_json()["error"] }),
+                })
+                .collect();
+            ok(&rows)
         }
     }
 

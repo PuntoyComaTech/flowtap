@@ -56,7 +56,7 @@ pub struct BrowserConfig {
     pub password_store: String,
     /// Extra command line arguments.
     pub extra_args: Vec<String>,
-    /// Seconds to wait for the browser to expose its DevTools port.
+    /// Seconds to wait for the browser to expose its `DevTools` port.
     pub launch_timeout_s: u64,
     /// Seconds a long-lived (library/MCP) browser may sit idle before it is closed.
     pub idle_close_s: u64,
@@ -218,7 +218,7 @@ pub struct Config {
 impl Config {
     /// Load from `path`, or the default location; a missing file gives the defaults.
     pub fn load(path: Option<&Path>) -> Result<Self> {
-        let path = path.map(Path::to_path_buf).unwrap_or_else(config_path);
+        let path = path.map_or_else(config_path, Path::to_path_buf);
         let mut cfg: Config = if path.exists() {
             let text = std::fs::read_to_string(&path)?;
             toml::from_str(&text).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?
@@ -271,48 +271,55 @@ impl Config {
     }
 
     /// The ledger database path.
+    #[must_use]
     pub fn ledger_path(&self) -> PathBuf {
         self.data_dir.join("ledger.sqlite3")
     }
 
     /// Directory of captured request templates.
+    #[must_use]
     pub fn templates_dir(&self) -> PathBuf {
         self.data_dir.join("templates")
     }
 
     /// Directory of cross-process locks.
+    #[must_use]
     pub fn locks_dir(&self) -> PathBuf {
         self.data_dir.join("locks")
     }
 
     /// Render as TOML (for `flowtap config show`).
+    #[must_use]
     pub fn to_toml(&self) -> String {
         toml::to_string_pretty(self).unwrap_or_default()
     }
 }
 
 /// The user's home directory.
+#[must_use]
 pub fn home_dir() -> PathBuf {
-    directories::BaseDirs::new()
-        .map(|b| b.home_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."))
+    directories::BaseDirs::new().map_or_else(|| PathBuf::from("."), |b| b.home_dir().to_path_buf())
 }
 
 /// `~/.local/share/flowtap` (XDG data dir).
+#[must_use]
 pub fn data_dir() -> PathBuf {
-    directories::BaseDirs::new()
-        .map(|b| b.data_dir().join("flowtap"))
-        .unwrap_or_else(|| PathBuf::from(".flowtap"))
+    directories::BaseDirs::new().map_or_else(
+        || PathBuf::from(".flowtap"),
+        |b| b.data_dir().join("flowtap"),
+    )
 }
 
 /// `~/.config/flowtap/config.toml`.
+#[must_use]
 pub fn config_path() -> PathBuf {
     if let Ok(p) = std::env::var("FLOWTAP_CONFIG") {
         return PathBuf::from(p);
     }
-    directories::BaseDirs::new()
-        .map(|b| b.config_dir().join("flowtap/config.toml"))
-        .unwrap_or_else(|| PathBuf::from("flowtap.toml"))
+    directories::BaseDirs::new().map_or_else(
+        || PathBuf::from("flowtap.toml"),
+        |b| b.config_dir().join("flowtap/config.toml"),
+    )
 }
 
 fn expand_tilde(p: &Path) -> PathBuf {

@@ -39,7 +39,7 @@ impl std::fmt::Debug for Browser {
         f.debug_struct("Browser")
             .field("visibility", &self.visibility)
             .field("owned", &self.child.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -204,21 +204,25 @@ impl Browser {
     }
 
     /// The CDP connection.
+    #[must_use]
     pub fn cdp(&self) -> &Cdp {
         &self.cdp
     }
 
     /// Headless or visible.
+    #[must_use]
     pub fn visibility(&self) -> Visibility {
         self.visibility
     }
 
     /// The user agent flowtap's pages and HTTP calls present.
+    #[must_use]
     pub fn user_agent(&self) -> &str {
         &self.user_agent
     }
 
     /// The browser's major version.
+    #[must_use]
     pub fn major_version(&self) -> &str {
         &self.major
     }
@@ -353,6 +357,7 @@ impl Page {
     }
 
     /// The CDP connection (for event subscriptions).
+    #[must_use]
     pub fn cdp(&self) -> &Cdp {
         &self.cdp
     }
@@ -490,14 +495,18 @@ impl Page {
         let url = serde_json::to_string(path_and_query)?;
         let body = serde_json::to_string(body)?;
         let script = format!(
-            r#"(async () => {{
+            r"(async () => {{
   const r = await fetch({url}, {{ method: 'POST', credentials: 'include', body: {body},
     headers: {{ 'content-type': 'application/x-www-form-urlencoded;charset=UTF-8', 'x-same-domain': '1' }} }});
   return [r.status, await r.text()];
-}})()"#
+}})()"
         );
         let v = self.eval_timeout(&script, timeout).await?;
-        let status = v.get(0).and_then(Value::as_u64).unwrap_or(0) as u16;
+        let status = v
+            .get(0)
+            .and_then(Value::as_u64)
+            .and_then(|s| u16::try_from(s).ok())
+            .unwrap_or(0);
         let text = v
             .get(1)
             .and_then(Value::as_str)
@@ -528,7 +537,12 @@ fn cookie_from_cdp(v: &Value) -> Option<Cookie> {
         .get("expires")
         .and_then(Value::as_f64)
         .filter(|e| *e > 0.0)
-        .map(|e| e as i64);
+        // Cookie expiry in seconds since 1970: far inside i64; the fraction is dropped on purpose.
+        .map(|e| {
+            #[allow(clippy::cast_possible_truncation)]
+            let secs = e.trunc() as i64;
+            secs
+        });
     let same_site = match v.get("sameSite").and_then(Value::as_str) {
         Some("Strict") => SameSite::Strict,
         Some("Lax") => SameSite::Lax,
@@ -552,6 +566,7 @@ fn cookie_from_cdp(v: &Value) -> Option<Cookie> {
 }
 
 /// The CDP `CookieParam` for `c`. Host-only cookies are set by URL so they stay host-only.
+#[must_use]
 pub fn cookie_to_cdp(c: &Cookie) -> Value {
     let mut p = json!({
         "name": c.name,
@@ -575,6 +590,7 @@ pub fn cookie_to_cdp(c: &Cookie) -> Value {
 }
 
 /// Build the `Cookie` header a browser would send to `host`.
+#[must_use]
 pub fn cookie_header(cookies: &[Cookie], host: &str, now: i64) -> Option<Secret> {
     let mut pairs: Vec<&Cookie> = cookies
         .iter()
@@ -598,6 +614,7 @@ pub fn cookie_header(cookies: &[Cookie], host: &str, now: i64) -> Option<Secret>
 }
 
 /// Default profile dir helper for messages.
+#[must_use]
 pub fn describe_profile(p: &Path) -> PathBuf {
     p.to_path_buf()
 }

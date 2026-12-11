@@ -74,6 +74,7 @@ fn wiz_value(html: &str, key: &str) -> Option<String> {
 }
 
 /// Read the shell tokens from Flow's HTML; `None` when signed out (no `SNlM0e`).
+#[must_use]
 pub fn shell_tokens(html: &str) -> Option<ShellTokens> {
     let at = wiz_value(html, "SNlM0e").filter(|s| !s.is_empty())?;
     let bl = wiz_value(html, "cfb2h").filter(|b| b.starts_with("boq_") && b.len() < 120);
@@ -85,6 +86,7 @@ pub fn shell_tokens(html: &str) -> Option<ShellTokens> {
 }
 
 /// The form body for one call: `f.req` wrapping `payload`, plus `at`.
+#[must_use]
 pub fn build_body(rpcid: &str, payload: &Value, at: &str) -> String {
     let inner = serde_json::to_string(payload).unwrap_or_else(|_| "[]".into());
     let freq = serde_json::to_string(&Value::Array(vec![Value::Array(vec![Value::Array(vec![
@@ -101,6 +103,7 @@ pub fn build_body(rpcid: &str, payload: &Value, at: &str) -> String {
 }
 
 /// The query string for one call.
+#[must_use]
 pub fn build_query(rpcid: &str, source_path: &str, tokens: &ShellTokens, reqid: u32) -> String {
     let mut q = url::form_urlencoded::Serializer::new(String::new());
     q.append_pair("rpcids", rpcid)
@@ -139,6 +142,7 @@ pub fn decode_freq(freq: &str) -> Vec<(String, Value)> {
 }
 
 /// Decode a form-encoded request body into `(rpcid, payload)` pairs.
+#[must_use]
 pub fn decode_body(body: &str) -> Vec<(String, Value)> {
     url::form_urlencoded::parse(body.as_bytes())
         .find(|(k, _)| k == "f.req")
@@ -173,6 +177,7 @@ fn wrb_rows(text: &str) -> Vec<Vec<Value>> {
 }
 
 /// Every reply frame `(rpcid, payload)`; error frames (null payload) are left out.
+#[must_use]
 pub fn parse_frames(text: &str) -> Vec<(String, Value)> {
     wrb_rows(text)
         .into_iter()
@@ -187,6 +192,7 @@ pub fn parse_frames(text: &str) -> Vec<(String, Value)> {
 }
 
 /// The first payload for `rpcid`, if any.
+#[must_use]
 pub fn frame_for(text: &str, rpcid: &str) -> Option<Value> {
     parse_frames(text)
         .into_iter()
@@ -212,6 +218,7 @@ fn strings(node: &Value, out: &mut Vec<String>) {
 }
 
 /// Every error frame in a reply.
+#[must_use]
 pub fn rpc_errors(text: &str) -> Vec<RpcError> {
     wrb_rows(text)
         .into_iter()
@@ -243,20 +250,21 @@ fn uuid_re() -> &'static Regex {
 }
 
 /// Whether `s` is a Flow id (a UUID).
+#[must_use]
 pub fn is_uuid(s: &str) -> bool {
     uuid_re().is_match(s)
 }
 
 /// Whether a (form-encoded) request body carries a reCAPTCHA Enterprise token.
+///
+/// # Panics
+/// Never: the pattern is a constant that compiles.
 #[must_use]
 pub fn carries_token(body: &str) -> bool {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re =
         RE.get_or_init(|| regex::Regex::new(r"0cAF[A-Za-z0-9_-]{100,}").expect("static regex"));
-    let decoded: String = url::form_urlencoded::parse(body.as_bytes())
-        .map(|(k, v)| format!("{k}={v}&"))
-        .collect();
-    re.is_match(body) || re.is_match(&decoded)
+    re.is_match(body) || url::form_urlencoded::parse(body.as_bytes()).any(|(_, v)| re.is_match(&v))
 }
 
 /// The length of a video record as Flow lists it (`[width, height, [seconds, nanos]]` inside
@@ -284,6 +292,7 @@ pub fn video_length(frame: &Value, workflow_id: &str) -> Option<(u64, u32)> {
 }
 
 /// Index into nested arrays.
+#[must_use]
 pub fn at<'a>(v: &'a Value, path: &[usize]) -> Option<&'a Value> {
     let mut cur = v;
     for &i in path {
@@ -312,25 +321,30 @@ pub struct Record {
     pub prompt: Option<String>,
     /// Creation time, unix seconds.
     pub created: Option<i64>,
-    /// Whether the record carries a MEDIA_INFO block (slot 7): clips do, images do not.
+    /// Whether the record carries a `MEDIA_INFO` block (slot 7): clips do, images do not.
     pub has_media_info: bool,
 }
 
 impl Record {
+    #[must_use]
     pub fn is_done(&self) -> bool {
         self.status == Some(status::DONE)
     }
+    #[must_use]
     pub fn is_running(&self) -> bool {
-        matches!(self.status, Some(status::RUNNING) | Some(status::SUBMITTED))
+        matches!(self.status, Some(status::RUNNING | status::SUBMITTED))
     }
     /// A stub (`jwpduf` for an id with no record yet): status 4, no media id, no error.
+    #[must_use]
     pub fn is_stub(&self) -> bool {
         self.media_id.is_empty() && self.error_code.is_none() && self.status == Some(status::STUB)
     }
+    #[must_use]
     pub fn is_failed(&self) -> bool {
         self.status.is_some() && !self.is_done() && !self.is_running() && !self.is_stub()
     }
-    /// Whether this record is a video (a video model key, or a MEDIA_INFO block).
+    /// Whether this record is a video (a video model key, or a `MEDIA_INFO` block).
+    #[must_use]
     pub fn is_video(&self) -> bool {
         self.has_media_info
             || self.model_key.as_deref().is_some_and(|k| {
@@ -361,8 +375,7 @@ pub fn decode_record(node: &[Value]) -> Record {
         .and_then(|c| c.get(1))
         .and_then(Value::as_array)
         .and_then(|p| Some((p.first()?.as_i64()?, p.get(1)?.as_str()?.to_string())))
-        .map(|(c, m)| (Some(c), Some(m)))
-        .unwrap_or((None, None));
+        .map_or((None, None), |(c, m)| (Some(c), Some(m)));
     let mut req_strings = Vec::new();
     if let Some(req) = at(&n, &[5, 6, 1, 0]) {
         strings(req, &mut req_strings);
@@ -385,6 +398,9 @@ pub fn decode_record(node: &[Value]) -> Record {
 }
 
 /// A model key (`macaron_cookie_edit_360p`, `veo_3_1_i2v_lite`, ...).
+///
+/// # Panics
+/// Never: the pattern is a constant that compiles.
 pub fn key_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
@@ -393,8 +409,8 @@ pub fn key_re() -> &'static Regex {
 }
 
 /// Every record (three UUIDs plus a DETAILS list) anywhere under `node`.
+#[must_use]
 pub fn find_records(node: &Value) -> Vec<Record> {
-    let mut out = Vec::new();
     fn walk(v: &Value, out: &mut Vec<Record>) {
         if let Value::Array(a) = v {
             if record_shaped(a, true) {
@@ -406,11 +422,13 @@ pub fn find_records(node: &Value) -> Vec<Record> {
             }
         }
     }
+    let mut out = Vec::new();
     walk(node, &mut out);
     out
 }
 
 /// The record whose slot 0 is exactly `id` (works for derived ids like `<wf>_upsampled`).
+#[must_use]
 pub fn find_record_by_id(node: &Value, id: &str) -> Option<Record> {
     match node {
         Value::Array(a) => {
@@ -428,6 +446,7 @@ pub fn find_record_by_id(node: &Value, id: &str) -> Option<Record> {
 }
 
 /// The record for `id` in `rpcid`'s frames of a reply.
+#[must_use]
 pub fn record_in_reply(text: &str, rpcid: &str, id: &str) -> Option<Record> {
     parse_frames(text)
         .iter()
@@ -447,6 +466,7 @@ pub fn submitted_record(text: &str, rpcid: &str) -> Result<Record> {
 }
 
 /// The original mp4 URL in an `as29s` reply: an https URL whose path is `/video/<id>`.
+#[must_use]
 pub fn original_video_url(text: &str, id: &str) -> Option<String> {
     let want = format!("/video/{id}");
     for (r, p) in parse_frames(text) {
@@ -468,6 +488,7 @@ pub fn original_video_url(text: &str, id: &str) -> Option<String> {
 }
 
 /// Hosts a Flow media URL may point to. Downloads go nowhere else.
+#[must_use]
 pub fn is_allowed_media_host(u: &str) -> bool {
     let Ok(parsed) = url::Url::parse(u) else {
         return false;
@@ -559,10 +580,12 @@ pub fn classify_submit(rpcid: &str, http_status: u16, text: &str) -> Result<Subm
         }
         if matches!(
             e.code,
-            Some(code::INVALID_ARGUMENT)
-                | Some(code::NOT_FOUND)
-                | Some(code::PERMISSION_DENIED)
-                | Some(code::UNAUTHENTICATED)
+            Some(
+                code::INVALID_ARGUMENT
+                    | code::NOT_FOUND
+                    | code::PERMISSION_DENIED
+                    | code::UNAUTHENTICATED
+            )
         ) && !has_record
         {
             return Ok(SubmitOutcome::Refused {
@@ -606,11 +629,11 @@ mod tests {
 
     fn record(status: i64) -> Value {
         let mut details = vec![Value::Null; 14];
-        details[0] = json!([1765400000]);
+        details[0] = json!([1_765_400_000]);
         details[1] = json!("a cat");
         details[6] = json!([null, [[null, null, null, "macaron_cookie_edit_360p", 1]]]);
         details[8] = json!([status]);
-        details[13] = json!(123456);
+        details[13] = json!(123_456);
         json!([
             WF,
             PID,
@@ -673,8 +696,14 @@ mod tests {
                 reasons: vec![UNUSUAL_ACTIVITY.into()]
             }]
         );
-        assert!(parse_frames(err).is_empty());
-        assert!(parse_frames("<html>login</html>").is_empty());
+        assert_eq!(
+            parse_frames(err),
+            [] as [(std::string::String, serde_json::Value); 0]
+        );
+        assert_eq!(
+            parse_frames("<html>login</html>"),
+            [] as [(std::string::String, serde_json::Value); 0]
+        );
     }
 
     #[test]
@@ -683,7 +712,7 @@ mod tests {
         let r = record_in_reply(&text, "jwpduf", WF).unwrap();
         assert!(r.is_done());
         assert_eq!(r.media_id, MID);
-        assert_eq!(r.size_bytes, Some(123456));
+        assert_eq!(r.size_bytes, Some(123_456));
         assert_eq!(r.model_key.as_deref(), Some("macaron_cookie_edit_360p"));
         assert_eq!(r.aspect_slot, Some(1));
         assert_eq!(r.prompt.as_deref(), Some("a cat"));

@@ -52,6 +52,7 @@ pub enum Mode {
 }
 
 impl Mode {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Mode::T2v => "t2v",
@@ -73,12 +74,14 @@ pub enum Aspect {
 
 impl Aspect {
     /// The video aspect slot on the wire.
+    #[must_use]
     pub fn slot(self) -> i64 {
         match self {
             Aspect::Portrait => 1,
             Aspect::Landscape => 2,
         }
     }
+    #[must_use]
     pub fn from_slot(s: i64) -> Option<Self> {
         match s {
             1 => Some(Aspect::Portrait),
@@ -86,6 +89,7 @@ impl Aspect {
             _ => None,
         }
     }
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Aspect::Portrait => "9:16",
@@ -117,6 +121,7 @@ pub enum Resolution {
 }
 
 impl Resolution {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Resolution::P360 => "360p",
@@ -172,6 +177,7 @@ impl std::str::FromStr for Scale {
 
 impl Scale {
     /// `(upsampler key, item[6], derived record suffix)` for a `p0UkFb` export.
+    #[must_use]
     pub fn export(self) -> Option<(&'static str, i64, &'static str)> {
         match self {
             Scale::P1080 => Some(("veo_3_1_upsampler_1080p", 2, "_upsampled")),
@@ -181,9 +187,11 @@ impl Scale {
         }
     }
     /// Whether this export spends credits.
+    #[must_use]
     pub fn is_billed(self) -> bool {
         matches!(self, Scale::P4k)
     }
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Scale::P1080 => "1080p",
@@ -195,19 +203,19 @@ impl Scale {
 }
 
 /// The most reference images each model and mode takes.
+#[must_use]
 pub fn max_references(model: Model, mode: Mode) -> usize {
     match (model, mode) {
         // Flow's own edit request carries at most 5 (`jIps6` entry[8] keeps 5; measured by gflow).
         (Model::Omni12Flash, Mode::Edit) => 5,
         (Model::Omni12Flash, Mode::R2v) => 7,
         (Model::Veo31Lite, Mode::R2v) => 3,
-        (_, Mode::T2v) => 0,
-        (_, Mode::I2v) => 0,
-        (Model::Veo31Lite, Mode::Edit) => 0,
+        (_, Mode::T2v | Mode::I2v) | (Model::Veo31Lite, Mode::Edit) => 0,
     }
 }
 
 /// Selectable durations in seconds.
+#[must_use]
 pub fn durations(model: Model) -> std::ops::RangeInclusive<u32> {
     match model {
         Model::Omni12Flash => 3..=15,
@@ -256,6 +264,7 @@ pub fn wire_key(
 
 /// Price estimate when the catalog gives none: Omni 1.2 Flash bills per second, 1 credit at
 /// 360p and 3 at 720p, doubled for seconds 11-15; Veo 3.1 Lite 10 per clip.
+#[must_use]
 pub fn estimate_credits(model: Model, duration_s: u32, res: Resolution) -> u32 {
     match model {
         Model::Omni12Flash => {
@@ -286,6 +295,7 @@ pub struct Family {
 
 /// Parse Flow's `HTrJv` catalog: families are `[display, usages, enabled, key, ...]`, each
 /// usage `[key, _, _, _, [[tier, [[null, credits]]] | [tier, [null, []]], ...]]`.
+#[must_use]
 pub fn parse_catalog(payload: &Value) -> Vec<Family> {
     fn is_family(n: &[Value]) -> bool {
         n.len() >= 4
@@ -313,7 +323,7 @@ pub fn parse_catalog(payload: &Value) -> Vec<Family> {
         {
             return Some(TierPrice {
                 tier,
-                credits: Some(c as u32),
+                credits: Some(u32::try_from(c).ok()?),
             });
         }
         if body.len() == 2 && body[0].is_null() && body[1].as_array().is_some_and(Vec::is_empty) {

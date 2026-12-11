@@ -543,9 +543,8 @@ impl Flow {
             }
             text
         };
-        let frame = match wire::frame_for(&text, rpc::IMAGE) {
-            Some(f) => f,
-            None => return Err(image_error(&text)),
+        let Some(frame) = wire::frame_for(&text, rpc::IMAGE) else {
+            return Err(image_error(&text));
         };
         let mut images = parse_reply(&frame);
         if images.is_empty() {

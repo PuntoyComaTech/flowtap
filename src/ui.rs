@@ -51,13 +51,13 @@ pub fn parse_video_upload_reply(raw: &str, project_id: &str) -> Option<UploadedV
     })
 }
 
-const CLICK_ADD_JS: &str = r#"(() => {
+const CLICK_ADD_JS: &str = r"(() => {
   const icon = el => [...el.querySelectorAll('mat-icon, i, span')].some(i => i.textContent.trim() === 'add');
   const btn = [...document.querySelectorAll('button')].find(b => !b.closest('flow-prompt-box') && icon(b) && b.offsetParent !== null);
   if (!btn) return 'missing';
   btn.click();
   return 'ok';
-})()"#;
+})()";
 
 const CLICK_UPLOAD_ITEM_JS: &str = r#"(() => {
   const item = [...document.querySelectorAll('.cdk-overlay-pane [role="menuitem"]')]
@@ -90,6 +90,8 @@ async fn poll_js(page: &Page, js: &str, want: &str, timeout: Duration) -> Result
 ///
 /// The page must already be on `/project/<id>`. Requires the owner's recorded acceptance of
 /// Flow's upload terms in this profile; flowtap never clicks that dialog.
+// One event loop over the upload's network events; splitting it would split that loop.
+#[allow(clippy::too_many_lines)]
 pub async fn upload_video(page: &Page, project_id: &str, path: &Path) -> Result<UploadedVideo> {
     if page.local_storage_get(VIDEO_CONSENT_KEY).await?.as_deref() != Some("true") {
         return Err(Error::UploadTermsRequired(
@@ -142,9 +144,8 @@ pub async fn upload_video(page: &Page, project_id: &str, path: &Path) -> Result<
             }
             let ev = match tokio::time::timeout(remaining.min(Duration::from_secs(1)), events.recv()).await {
                 Ok(Ok(ev)) => ev,
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) | Err(_) => continue,
                 Ok(Err(_)) => return Err(Error::Browser("DevTools connection closed".into())),
-                Err(_) => continue,
             };
             if ev.session_id.as_deref() != Some(&page.session_id) {
                 continue;
@@ -219,12 +220,12 @@ pub const DESKTOP_VIEWPORT: (u32, u32) = (1300, 950);
 
 /// Shared page helpers for the automated steps. Selectors use classes, roles and Material
 /// icon names, never visible labels (the account's UI language varies).
-const HELPERS_JS: &str = r#"
+const HELPERS_JS: &str = r"
 const ftIcon = (el, name) => [...el.querySelectorAll('mat-icon, i')].some(i => i.textContent.trim() === name);
 const ftVisible = el => !!el && el.offsetParent !== null;
 const ftClickable = el => el.closest('button, [role=button], [role=tab], [role=radio], [role=option], mat-button-toggle') || el;
 const ftOverlay = () => document.querySelector('.cdk-overlay-container');
-"#;
+";
 
 fn js(body: &str) -> String {
     format!("(async () => {{ {HELPERS_JS}\n{body}\n}})()")
@@ -232,20 +233,20 @@ fn js(body: &str) -> String {
 
 /// Close the agent side panel and switch the prompt bar's agent off, so the bar sends
 /// generation requests directly with explicit settings.
-const AGENT_OFF_JS: &str = r#"
+const AGENT_OFF_JS: &str = r"
 const close = [...document.querySelectorAll('button')].find(b => ftVisible(b) && ftIcon(b, 'right_panel_close'));
 if (close) { close.click(); await new Promise(r => setTimeout(r, 800)); }
 const sw = [...document.querySelectorAll('button.switch[aria-pressed]')].find(b => ftVisible(b) && (ftIcon(b, 'spark') || ftIcon(b, 'spark_off')));
 if (!sw) return 'no_switch';
 if (sw.getAttribute('aria-pressed') === 'true') { sw.click(); await new Promise(r => setTimeout(r, 800)); }
 return document.querySelector('flow-prompt-box button.settings-trigger-button') ? 'ok' : 'no_settings';
-"#;
+";
 
 /// Open the settings popover and pick video, ingredients, the aspect and 360p.
 fn settings_js(portrait: bool) -> String {
     let crop = if portrait { "crop_9_16" } else { "crop_16_9" };
     js(&format!(
-        r#"
+        r"
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const trigger = [...document.querySelectorAll('flow-prompt-box button.settings-trigger-button')].find(ftVisible);
 if (!trigger) return 'no_trigger';
@@ -266,7 +267,7 @@ if (!res) return 'no_360p';
 ftClickable(res).click();
 await sleep(500);
 return 'ok';
-"#
+"
     ))
 }
 
@@ -274,7 +275,7 @@ return 'ok';
 fn add_item_js(title: &str) -> String {
     let t = serde_json::to_string(title).unwrap_or_else(|_| "\"\"".into());
     js(&format!(
-        r#"
+        r"
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const chips = () => document.querySelectorAll('flow-prompt-box button.chip-container').length;
 const before = chips();
@@ -296,30 +297,30 @@ for (let i = 0; i < 40; i++) {{
   if (add) {{ add.click(); await sleep(900); return chips() > before ? 'ok' : 'not_added'; }}
 }}
 return 'not_added';
-"#
+"
     ))
 }
 
-const CLEAR_DRAFT_JS: &str = r#"
+const CLEAR_DRAFT_JS: &str = r"
 const clear = [...document.querySelectorAll('flow-prompt-box button.clear-button')].find(ftVisible);
 if (clear) { clear.click(); await new Promise(r => setTimeout(r, 800)); }
 return document.querySelectorAll('flow-prompt-box button.chip-container').length === 0 ? 'ok' : 'draft_kept';
-"#;
+";
 
-const FOCUS_PROMPT_JS: &str = r#"
+const FOCUS_PROMPT_JS: &str = r"
 const pm = [...document.querySelectorAll('.ProseMirror')].find(ftVisible);
 if (!pm) return 'no_prompt';
 pm.focus();
 return 'ok';
-"#;
+";
 
 /// Click the prompt bar's generate button.
-pub const CLICK_GENERATE_JS: &str = r#"(() => {
+pub const CLICK_GENERATE_JS: &str = r"(() => {
   const b = [...document.querySelectorAll('flow-prompt-box button.generate-icon-button')].find(b => b.offsetParent !== null && !b.disabled);
   if (!b) return 'no_generate';
   b.click();
   return 'ok';
-})()"#;
+})()";
 
 async fn step(page: &Page, script: &str, what: &str) -> Result<()> {
     let v = page.eval_timeout(script, Duration::from_secs(60)).await?;
@@ -451,9 +452,7 @@ pub async fn capture_billed(
             let _ = page.call("Fetch.disable", json!({})).await;
             return Err(Error::Ui(format!(
                 "Flow's generate button did not respond ({})",
-                clicked
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|e| e.to_string())
+                clicked.map_or_else(|e| e.to_string(), |v| v.to_string())
             )));
         }
     }
@@ -468,9 +467,8 @@ pub async fn capture_billed(
         }
         let ev = match tokio::time::timeout(remaining, events.recv()).await {
             Ok(Ok(ev)) => ev,
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) | Err(_) => continue,
             Ok(Err(_)) => break Err(Error::Browser("DevTools connection closed".into())),
-            Err(_) => continue,
         };
         if ev.method != "Fetch.requestPaused" || ev.session_id.as_deref() != Some(&page.session_id)
         {

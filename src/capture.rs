@@ -103,6 +103,8 @@ impl Flow {
     ///
     /// # Errors
     /// Upload, session and UI errors; `Ui` when Flow's page does not match the steps.
+    // The UI steps in the order a person takes them; splitting would hide that order.
+    #[allow(clippy::too_many_lines)]
     pub async fn capture_edit_auto(
         &self,
         project: &str,
