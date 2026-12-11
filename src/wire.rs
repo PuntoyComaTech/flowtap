@@ -333,9 +333,14 @@ pub fn has_token_pair(v: &Value) -> bool {
 #[must_use]
 pub fn carries_token(body: &str) -> bool {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let calls = decode_body(body);
-    if !calls.is_empty() {
-        return calls.iter().any(|(_, p)| has_token_pair(p));
+    let decoded = decode_body_checked(body);
+    if decoded.calls.iter().any(|(_, p)| has_token_pair(p)) {
+        return true;
+    }
+    // Every call decoded and none carries a pair: no token. Anything dropped or undecodable
+    // falls back to the raw shape check (fails closed).
+    if decoded.complete && !decoded.calls.is_empty() {
+        return false;
     }
     // reCAPTCHA Enterprise tokens start with "0" and a letter ("0cAF..." today).
     let re = RE
@@ -914,6 +919,20 @@ mod tests {
             [null, 22, [tok.clone(), 1]]
         ]))));
         assert!(carries_token(&freq(&json!([{"ctx": [tok.clone(), 1]}]))));
+        // A batch with a call that did not decode falls back to the raw shape check.
+        let partial = format!(
+            "f.req={}&at=y",
+            url::form_urlencoded::byte_serialize(
+                json!([[
+                    ["nzlxg", "[]", null, "generic"],
+                    ["zzNew", format!("{{bad {tok}"), null, "generic"]
+                ]])
+                .to_string()
+                .as_bytes()
+            )
+            .collect::<String>()
+        );
+        assert!(carries_token(&partial));
         // A long base64 image (no pair) is not a token.
         assert!(!carries_token(&freq(&json!([
             [null, 22],

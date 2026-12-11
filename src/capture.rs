@@ -104,6 +104,10 @@ impl Flow {
                 return Err(e);
             }
         };
+        if abort {
+            // The aborting capture closed its page; drop the browser so learn() starts clean.
+            self.close().await;
+        }
         self.learn(project, captured, abort).await
     }
 
@@ -214,6 +218,8 @@ impl Flow {
                 captured.rpcid
             )));
         }
+        // The aborting capture closed its page; drop the browser so learn() starts clean.
+        self.close().await;
         self.learn(project, captured, true).await
     }
 

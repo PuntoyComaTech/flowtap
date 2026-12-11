@@ -1334,12 +1334,12 @@ impl Flow {
         match outcome {
             Ok(r) => Ok(r),
             Err(e) => {
-                let current = self.ledger.get(&job.id)?.map(|j| j.state);
+                let current = self.ledger.get(&job.id).ok().flatten().map(|j| j.state);
                 let state = state_after_error(&e, current);
                 // Only while the row is still this call's (a lost claim means another call
                 // owns it now).
-                self.ledger.mark_claimed(&job, state, Some(&e))?;
-                Err(e)
+                let noted = self.ledger.mark_claimed(&job, state, Some(&e));
+                Err(keep_primary(e, noted))
             }
         }
     }
@@ -1549,11 +1549,16 @@ impl Flow {
             output = Some(saved.display().to_string());
         }
         let after = self.credits().await.ok().map(|c| i64::from(c.credits));
-        self.ledger.mark_done(&job.id, output.as_deref(), after)?;
+        // Flow finished the job: a ledger that cannot record it must not make it look unbilled.
+        let unrecorded = |e: &Error| accepted_unrecorded(&record.workflow_id, e);
+        self.ledger
+            .mark_done(&job.id, output.as_deref(), after)
+            .map_err(|e| unrecorded(&e))?;
         let j = self
             .ledger
-            .get(&job.id)?
-            .ok_or_else(|| Error::Ledger("job vanished".into()))?;
+            .get(&job.id)
+            .map_err(|e| unrecorded(&e))?
+            .ok_or_else(|| unrecorded(&Error::Ledger("job vanished".into())))?;
         Ok(JobResult::from_job(&j, false))
     }
 
@@ -1958,10 +1963,12 @@ impl Flow {
             Err(e) => {
                 // Nothing was sent for a fresh job: release its planned row at once (no
                 // hour-long Busy, no day-cap reservation left behind).
-                if !sent_before {
-                    self.ledger.mark_claimed(&job, State::Refused, Some(&e))?;
-                }
-                return Err(e);
+                let noted = if sent_before {
+                    Ok(())
+                } else {
+                    self.ledger.mark_claimed(&job, State::Refused, Some(&e))
+                };
+                return Err(keep_primary(e, noted));
             }
         };
         let existing = wire::record_in_reply(&text, rpc::POLL, &derived).filter(|r| !r.is_stub());
@@ -1972,8 +1979,8 @@ impl Flow {
                     req.scale.as_str(),
                     r.error_message
                 ));
-                self.ledger.mark(&job.id, State::Failed, Some(&e))?;
-                return Err(e);
+                let noted = self.ledger.mark(&job.id, State::Failed, Some(&e));
+                return Err(keep_primary(e, noted));
             }
             Some(r) => {
                 self.ledger.mark_running(&job.id, &r.workflow_id, &media)?;
@@ -1987,11 +1994,23 @@ impl Flow {
                         req.scale.as_str()
                     ),
                 };
-                self.ledger.mark(&job.id, State::Indeterminate, Some(&e))?;
-                return Err(e);
+                let noted = self.ledger.mark(&job.id, State::Indeterminate, Some(&e));
+                return Err(keep_primary(e, noted));
             }
             None => {
                 let job = if sent_before {
+                    // A free export left submitting or running that Flow does not list (the
+                    // Busy guard above passed, so it is older than 180 s): its outcome is
+                    // unknown; record that, then send it again for free.
+                    if matches!(job.state, State::Submitting | State::Running) {
+                        self.ledger.mark(
+                            &job.id,
+                            State::Indeterminate,
+                            Some(&Error::Indeterminate {
+                                detail: "free export absent from Flow; sending it again".into(),
+                            }),
+                        )?;
+                    }
                     self.ledger.reopen_free(&job)?
                 } else {
                     job.clone()
@@ -2024,10 +2043,10 @@ impl Flow {
                 {
                     Ok(r) => r,
                     Err(e) => {
-                        let current = self.ledger.get(&job.id)?.map(|j| j.state);
+                        let current = self.ledger.get(&job.id).ok().flatten().map(|j| j.state);
                         let st = state_after_error(&e, current);
-                        self.ledger.mark_claimed(&job, st, Some(&e))?;
-                        return Err(e);
+                        let noted = self.ledger.mark_claimed(&job, st, Some(&e));
+                        return Err(keep_primary(e, noted));
                     }
                 }
             }
@@ -2036,16 +2055,13 @@ impl Flow {
         let done = match self.poll(&record.workflow_id, &project).await {
             Ok(d) => d,
             Err(e) => {
-                self.ledger.mark(
-                    &job.id,
-                    if matches!(e, Error::GenerationFailed(_)) {
-                        State::Failed
-                    } else {
-                        State::Running
-                    },
-                    Some(&e),
-                )?;
-                return Err(e);
+                let st = if matches!(e, Error::GenerationFailed(_)) {
+                    State::Failed
+                } else {
+                    State::Running
+                };
+                let noted = self.ledger.mark(&job.id, st, Some(&e));
+                return Err(keep_primary(e, noted));
             }
         };
         let saved = self
@@ -2259,8 +2275,8 @@ impl Flow {
                             "job {id}: no matching clip in project {project}; check Flow before running it again"
                         ),
                     };
-                    self.ledger.mark(&job.id, State::Indeterminate, Some(&e))?;
-                    return Err(e);
+                    let noted = self.ledger.mark(&job.id, State::Indeterminate, Some(&e));
+                    return Err(keep_primary(e, noted));
                 }
             }
         };
@@ -2287,8 +2303,8 @@ impl Flow {
                     Error::Timeout { .. } => State::Running,
                     _ => job.state,
                 };
-                self.ledger.mark(&job.id, st, Some(&e))?;
-                Err(e)
+                let noted = self.ledger.mark(&job.id, st, Some(&e));
+                Err(keep_primary(e, noted))
             }
         }
     }
@@ -2365,6 +2381,20 @@ struct Prepared {
     source: Option<Input>,
     start: Option<Input>,
     refs: Vec<Input>,
+}
+
+/// Return `primary`: a failure of the cleanup that records it (a ledger write) is logged
+/// and never replaces it, so an `Indeterminate` with its workflow id stays what the caller
+/// sees.
+fn keep_primary(primary: Error, cleanup: Result<()>) -> Error {
+    if let Err(c) = cleanup {
+        tracing::warn!(
+            cleanup = %crate::redact::redact(&c.to_string()),
+            error = %crate::redact::redact(&primary.to_string()),
+            "the ledger could not record this error; returning the original"
+        );
+    }
+    primary
 }
 
 /// Flow accepted a submit but the ledger could not record it: the outcome is known to Flow
@@ -2631,6 +2661,44 @@ mod tests {
             charged: Charged::Maybe,
         });
         assert_eq!(timeout.next_action(), crate::error::NextAction::Reconcile);
+    }
+
+    #[test]
+    fn a_broken_ledger_never_replaces_the_original_error() {
+        let ledger = Ledger::in_memory().unwrap();
+        let req = json!({});
+        let Begin::Submit(job) = ledger
+            .begin(
+                &NewJob {
+                    key: "k",
+                    kind: "edit",
+                    project_id: Some("P"),
+                    model_key: Some("m"),
+                    request: &req,
+                    quote: Some(6),
+                },
+                60,
+                600,
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        ledger.break_jobs_for_test();
+        let primary = Error::Indeterminate {
+            detail: "Flow accepted W-123 but the reply was lost".into(),
+        };
+        let noted = ledger.mark_claimed(&job, State::Indeterminate, Some(&primary));
+        assert!(noted.is_err());
+        let back = keep_primary(primary, noted);
+        assert!(matches!(&back, Error::Indeterminate { detail } if detail.contains("W-123")));
+        assert_eq!(back.charged(), Charged::Maybe);
+        // finish(): a mark_done that fails after Flow finished reads as accepted, unrecorded.
+        let done = ledger.mark_done(&job.id, None, None).unwrap_err();
+        let lost = accepted_unrecorded("W-123", &done);
+        assert!(lost.to_string().contains("W-123"));
+        assert_eq!(lost.charged(), Charged::Maybe);
+        assert!(ledger.get(&job.id).is_err());
     }
 
     #[test]

@@ -305,6 +305,12 @@ impl Ledger {
         })
     }
 
+    /// Make every job write fail (tests of error paths with a broken ledger).
+    #[cfg(test)]
+    pub(crate) fn break_jobs_for_test(&self) {
+        self.lock().execute_batch("DROP TABLE jobs").unwrap();
+    }
+
     /// An in-memory ledger (tests).
     pub fn in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
@@ -1023,5 +1029,20 @@ mod tests {
         assert_eq!(again.model_key.as_deref(), Some("k2"));
         assert_eq!(again.request, req);
         assert_eq!(again.quoted_credits, Some(4));
+    }
+
+    #[test]
+    fn a_free_export_stuck_submitting_can_be_recovered() {
+        let l = Ledger::in_memory().unwrap();
+        let Begin::Submit(job) = begin(&l, "stuck", 0).unwrap() else {
+            panic!()
+        };
+        l.mark_submitting(&job, None).unwrap();
+        // Submitting cannot be re-opened directly...
+        assert!(l.reopen_free(&job).is_err());
+        // ...upscale records it as unknown first, then sends it again for free.
+        l.mark(&job.id, State::Indeterminate, None).unwrap();
+        let again = l.reopen_free(&job).unwrap();
+        l.mark_submitting(&again, None).unwrap();
     }
 }

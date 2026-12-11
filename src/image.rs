@@ -666,6 +666,21 @@ fn unbilled(e: Error) -> Error {
             detail,
             charged: Charged::No,
         },
+        Error::Captcha { detail, .. } => Error::Captcha {
+            detail,
+            charged: Charged::No,
+        },
+        Error::Rejected {
+            code,
+            reasons,
+            detail,
+            ..
+        } => Error::Rejected {
+            code,
+            reasons,
+            detail,
+            charged: Charged::No,
+        },
         other => other,
     }
 }
