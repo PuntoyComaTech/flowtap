@@ -59,6 +59,8 @@ pub mod rpc {
     pub const INTERPOLATE: &str = "nprQif";
     /// Extend submit.
     pub const EXTEND: &str = "fZytfe";
+    /// Image generation (Nano Banana; free, priced 0 in the catalog).
+    pub const IMAGE: &str = "ogiZ0b";
 
     /// Every RPC that spends credits (a submit). Nothing else may carry a billed request.
     pub const BILLED: [&str; 6] = [T2V, I2V, R2V, EDIT, INTERPOLATE, EXTEND];

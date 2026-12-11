@@ -64,6 +64,8 @@ pub struct Credits {
     pub credits: u32,
     /// When Flow refreshes the allowance (unix seconds), when reported.
     pub refresh_at: Option<i64>,
+    /// The same instant as RFC 3339 (UTC), for people and dashboards.
+    pub refresh_at_rfc3339: Option<String>,
     /// `nzlxg` slots 1-3: plan codes Flow sends with the balance (meaning unmeasured).
     pub plan_codes: Vec<Option<i64>>,
 }
@@ -463,7 +465,7 @@ impl Flow {
     }
 
     /// Put the live page on a Flow page (a project page when `project` is given).
-    async fn arm(&self, live: &mut Live, project: Option<&str>) -> Result<()> {
+    pub(crate) async fn arm(&self, live: &mut Live, project: Option<&str>) -> Result<()> {
         let want = match project {
             Some(p) => format!("{}/project/{p}", self.cfg.flow.origin),
             None => format!("{}/", self.cfg.flow.origin),
@@ -497,7 +499,7 @@ impl Flow {
     }
 
     /// Send one batchexecute call once. Returns HTTP status and body.
-    async fn send(
+    pub(crate) async fn send(
         &self,
         live: &mut Live,
         rpcid: &str,
@@ -1537,6 +1539,27 @@ impl Flow {
         self.fetch_media(&url, out, expected).await
     }
 
+    /// Fetch a small media file (an image) into memory. Only Google media hosts, no cookies.
+    pub(crate) async fn fetch_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        if !wire::is_allowed_media_host(url) {
+            return Err(Error::WireFormat(
+                "refusing a media URL outside Google's hosts".into(),
+            ));
+        }
+        let net = |e: reqwest::Error| Error::Network {
+            detail: format!("download: {}", crate::redact::redact(&e.to_string())),
+            charged: Charged::No,
+        };
+        let resp = self.http.get(url).send().await.map_err(net)?;
+        if resp.status().as_u16() != 200 {
+            return Err(Error::Network {
+                detail: format!("download answered HTTP {}", resp.status().as_u16()),
+                charged: Charged::No,
+            });
+        }
+        Ok(resp.bytes().await.map_err(net)?.to_vec())
+    }
+
     async fn fetch_media(&self, url: &str, out: &Path, expected: Option<u64>) -> Result<PathBuf> {
         if !wire::is_allowed_media_host(url) {
             return Err(Error::WireFormat(
@@ -2158,6 +2181,12 @@ fn first_uuid(v: &Value) -> Option<String> {
 /// ints at `[2]`, `[3]` and a list at `[6]`.
 pub fn parse_credits(frame: &Value) -> Result<Credits> {
     let refresh_at = wire::at(frame, &[6, 0]).and_then(Value::as_i64);
+    let refresh_at_rfc3339 = refresh_at
+        .and_then(|t| time::OffsetDateTime::from_unix_timestamp(t).ok())
+        .and_then(|t| {
+            t.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        });
     let plan_codes = (1..4)
         .map(|i| frame.get(i).and_then(Value::as_i64))
         .collect();
@@ -2165,6 +2194,7 @@ pub fn parse_credits(frame: &Value) -> Result<Credits> {
         Some(Value::Number(n)) => Ok(Credits {
             credits: n.as_u64().unwrap_or(0) as u32,
             refresh_at,
+            refresh_at_rfc3339,
             plan_codes,
         }),
         Some(Value::Null) | None => {
@@ -2175,6 +2205,7 @@ pub fn parse_credits(frame: &Value) -> Result<Credits> {
                 Ok(Credits {
                     credits: 0,
                     refresh_at,
+                    refresh_at_rfc3339,
                     plan_codes,
                 })
             } else {
@@ -2345,6 +2376,12 @@ mod tests {
                 .unwrap()
                 .refresh_at,
             Some(1765400000)
+        );
+        // The renewal date as measured live on 2026-12-11 (the plan renews on 2026-12-20).
+        let live = parse_credits(&json!([1050, 1, 2, 2, null, 1050, [1_797_811_833]])).unwrap();
+        assert_eq!(
+            live.refresh_at_rfc3339.as_deref(),
+            Some("2026-12-21T00:10:33Z")
         );
         assert!(parse_credits(&json!([null])).is_err());
         assert!(parse_credits(&json!(["x"])).is_err());

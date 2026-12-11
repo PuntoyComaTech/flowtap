@@ -16,6 +16,7 @@ pub mod config;
 pub mod cookies;
 pub mod error;
 pub mod flow;
+pub mod image;
 pub mod keystore;
 pub mod ledger;
 pub mod models;
@@ -32,6 +33,9 @@ pub use config::Config;
 pub use error::{Charged, Error, NextAction, Result};
 pub use flow::{
     Credits, Flow, GenRequest, JobResult, MediaItem, Plan, ProjectInfo, UpscaleRequest,
+};
+pub use image::{
+    ImageAspect, ImageModel, ImagePlan, ImageRequest, ImageResult, ImageSize, Thinking,
 };
 pub use ledger::{Job, State};
 pub use models::{Aspect, Mode, Model, Resolution, Scale};

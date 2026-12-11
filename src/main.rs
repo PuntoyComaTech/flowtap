@@ -6,7 +6,8 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use flowtap::config::SessionSource;
 use flowtap::{
-    Aspect, Config, Error, Flow, GenRequest, Mode, Model, Resolution, Scale, UpscaleRequest,
+    Aspect, Config, Error, Flow, GenRequest, ImageRequest, Mode, Model, Resolution, Scale,
+    UpscaleRequest,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -90,6 +91,39 @@ enum Cmd {
     R2v {
         #[command(flatten)]
         g: GenArgs,
+    },
+    /// Generate images with Nano Banana (free: refused unless Flow's live catalog prices the
+    /// key at 0 credits on this account's tier).
+    Image {
+        /// What to make.
+        #[arg(long, short)]
+        prompt: String,
+        /// Reference image (file or media id); repeat for several (up to 10).
+        #[arg(long = "ref")]
+        references: Vec<String>,
+        /// 9:16 (default), 1:1 or 16:9.
+        #[arg(long, default_value = "9:16")]
+        aspect: String,
+        /// Images to make, 1-4.
+        #[arg(long, default_value_t = 1)]
+        count: u8,
+        /// nano-banana-3 (default), nano-banana-2.1, nano-banana-2-lite, nano-banana-pro.
+        #[arg(long, default_value = "nano-banana-3")]
+        model: String,
+        /// 4k (default; about 2720 px long side) or 1k.
+        #[arg(long, default_value = "4k")]
+        size: String,
+        /// Reasoning level: low, medium (default) or high.
+        #[arg(long, default_value = "medium")]
+        thinking: String,
+        #[arg(long)]
+        project: Option<String>,
+        /// Output file (one image) or directory (several).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Plan only: catalog price, tier, uploads; sends nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Upscale / export a clip: 1080p (free), 720p (free), gif (free), 4k (billed).
     Upscale {
@@ -422,6 +456,35 @@ async fn dispatch(flow: &Flow, j: bool, cmd: Cmd) -> flowtap::Result<()> {
             generate(flow, j, req, g.dry_run).await?;
         }
         Cmd::R2v { g } => generate(flow, j, g.request(Mode::R2v)?, g.dry_run).await?,
+        Cmd::Image {
+            prompt,
+            references,
+            aspect,
+            count,
+            model,
+            size,
+            thinking,
+            project,
+            out,
+            dry_run,
+        } => {
+            let req = ImageRequest {
+                prompt,
+                references,
+                aspect: aspect.parse()?,
+                count,
+                model: model.parse()?,
+                size: size.parse()?,
+                thinking: thinking.parse()?,
+                project,
+                out,
+            };
+            if dry_run {
+                print(j, &flow.image_plan(&req).await?);
+            } else {
+                print(j, &flow.image(req).await?);
+            }
+        }
         Cmd::Upscale {
             source,
             scale,
