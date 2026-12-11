@@ -1,0 +1,17 @@
+//! flowtap: drive Google Flow (flow.google.com) from Rust.
+//!
+//! * a Chromium-based browser (Brave) on flowtap's own profile holds the Google session and
+//!   mints reCAPTCHA tokens; it runs headless unless a human must act;
+//! * requests whose shape is known go out directly (batchexecute over reqwest, or the page's
+//!   own `fetch`), the rest are learned once from Flow's UI (`capture`);
+//! * every billable submit is written to a local SQLite ledger with an idempotency key
+//!   before it is sent, capped per call and per day, one at a time by default.
+//!
+//! The library entry point is [`Flow`].
+
+pub mod config;
+pub mod error;
+pub mod redact;
+
+pub use config::Config;
+pub use error::{Charged, Error, NextAction, Result};

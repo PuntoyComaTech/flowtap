@@ -1,0 +1,46 @@
+[package]
+name = "flowtap"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "Drive Google Flow (flow.google.com) from Rust: session, credits, upload, Omni 1.2 Flash edit, upscale, download. Library, CLI and MCP server."
+license = "MIT"
+repository = "https://github.com/PuntoyComaTech/flowtap"
+publish = false
+
+[lib]
+name = "flowtap"
+path = "src/lib.rs"
+
+[dependencies]
+aes = "0.9"
+base64 = "0.23"
+cbc = { version = "0.2", features = ["alloc"] }
+directories = "6"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+secret-service = { version = "6", default-features = false, features = ["rt-tokio", "crypto-rust"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.11"
+sha2 = "0.11"
+hmac = "0.13"
+tempfile = "3"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing", "macros", "local-offset"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "process", "fs", "io-util", "time", "sync", "signal"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
+toml = "1.2"
+tracing = "0.1"
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tokio = { version = "1.54", features = ["test-util"] }
+
+[profile.release]
+lto = "thin"
+strip = true

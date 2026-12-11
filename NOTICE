@@ -1,0 +1,46 @@
+flowtap
+Copyright (c) 2026 PuntoyComaTech. MIT License (see LICENSE).
+
+flowtap is an original Rust implementation. It is not a fork and contains no code
+copied from other projects. Several pieces of Flow-specific knowledge were learned
+from, and some logic was re-implemented after, gflow-cli:
+
+  gflow-cli - https://github.com/ffroliva/gflow-cli
+  MIT License
+  Copyright (c) 2026 Flavio Oliva (ffroliva)
+
+Re-implemented after gflow-cli's measurements and logic:
+  - the batchexecute envelope, reply frames, error frames and generation record
+    layout (src/wire.rs);
+  - the measured request payloads: request context, t2v (YhhmEf), Veo i2v
+    (eb1hJf), image upload (maseQ), video export (p0UkFb), GIF export (QZasKb),
+    reads nzlxg / HTrJv / UpteDb / Zzl0ze / ngNC2 / jwpduf / as29s, project create
+    (jHPbke) (src/payloads.rs, src/template.rs);
+  - the start-frame centred crop (src/payloads.rs);
+  - the zero-balance nzlxg reading and the HTrJv tier-price layout
+    (src/flow.rs, src/models.rs);
+  - the submit-reply classification (refused-not-billed vs indeterminate) and the
+    rule that a request is never resent after it left the process (src/wire.rs,
+    src/flow.rs);
+  - the video upload reply id mapping and Flow's upload-consent storage key
+    (src/ui.rs).
+
+The gflow-cli MIT license text:
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
