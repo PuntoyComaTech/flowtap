@@ -1,8 +1,8 @@
 # flowtap
 
 Drive Google Flow (`flow.google.com`) from Rust on your own Google account: session,
-credits, uploads, Omni 1.2 Flash video edit, text/image/reference to video, upscale and
-download. One crate, three faces:
+credits, uploads, Omni 1.2 Flash video edit, text/image/reference to video, Nano Banana
+images (free), upscale and download. One crate, three faces:
 
 - a library (`flowtap::Flow`, async, tokio) for the `mintlined` factory daemon;
 - a CLI (`flowtap ...`, `--json` for scripts);
@@ -59,12 +59,20 @@ These are the owner's to do; flowtap never does them on its own:
 # 1. Flow's upload terms ("I hold the rights to what I upload"). Required before any upload.
 flowtap session accept-upload-terms --i-own-the-rights
 
-# 2. Teach flowtap the edit request shape (once; again if Flow changes it).
-#    A window opens on the project: upload a clip in Flow, attach reference images, write a
-#    prompt, pick Omni 1.2 Flash and 360p, click Generate. flowtap captures the request and
-#    cancels it, so nothing is spent. Add --let-through to let that click render (billed).
+# 2. (Optional) re-learn the edit request shape if Flow changes it. flowtap ships the shape
+#    measured on 2026-12-11; a captured one in templates/ wins over it.
+#    Automatic, headless, nothing spent: flowtap uploads the clip and references, prepares
+#    the edit in Flow's prompt bar (agent off, video, ingredients, aspect, 360p, prompt),
+#    clicks Generate and cancels the request in the browser before it leaves.
+flowtap capture --project <PROJECT_ID> --auto --clip clip.mp4 --ref face.png -p "same motion, ..."
+#    Manual: a window opens on the project and you prepare and click Generate yourself;
+#    flowtap cancels it (add --let-through to let that click render, billed and not ledgered).
 flowtap capture --project <PROJECT_ID>
 ```
+
+`capture --auto` refuses to save anything but an edit (`jIps6`), holds any other request that
+carries a reCAPTCHA token, writes a screenshot to `templates/captures/` when a UI step does
+not match, and keeps each captured request (token removed) there for audits.
 
 Do the same capture for reference-to-video (`r2v`) if you need it: flowtap has no built-in
 shape for it.
@@ -78,14 +86,15 @@ claude mcp add --scope user flowtap-ro -- flowtap mcp --no-spend  # no spending 
 
 Tools: `session_status`, `session_ensure`, `session_import`, `credits`, `models`, `quote`,
 `projects_list`, `project_create`, `media_list`, `upload`, `upscale` (free scales only with
-`--no-spend`), `download`, `job_status`, `job_list`, `job_resume`, `ledger`, and the spending
+`--no-spend`), `image` (Nano Banana; free-guarded, so also under `--no-spend`; `dry_run`
+plans only), `download`, `job_status`, `job_list`, `job_resume`, `ledger`, and the spending
 tools `edit`, `t2v`, `i2v`, `r2v` (not registered with `--no-spend`). The browser closes after
 `browser.idle_close_s` of inactivity and restarts on the next call.
 
 ## CLI examples
 
 ```bash
-flowtap credits
+flowtap credits                                 # balance and renewal (refresh_at, RFC 3339)
 flowtap models --filter macaron_cookie_edit     # keys and credit price per tier
 flowtap projects list
 flowtap projects create "factory"
@@ -103,6 +112,11 @@ flowtap t2v -p "a paper boat on a pond" --duration 6
 flowtap i2v frame.png -p "slow push in" --duration 8
 flowtap r2v --ref a.png --ref b.png -p "..." --duration 8     # after `capture`
 flowtap t2v -p "..." --model veo-3.1-lite --resolution 720p
+
+# Nano Banana images: free. The live catalog price must be 0 on your tier or nothing is sent.
+flowtap image -p "a folded charcoal microfiber cloth on white marble" --aspect 1:1 --dry-run
+flowtap image -p "the cloth from the reference on a glass shower shelf" --ref cloth.jpg \
+  --aspect 9:16 --count 2 --size 4k --thinking medium --out out/cloth.jpg   # out/cloth-1.jpg, -2.jpg
 
 flowtap upscale <JOB_OR_MEDIA_ID> --scale 1080p                 # free; also 720p, gif; 4k is billed
 flowtap download <JOB_OR_MEDIA_ID> --out clip.mp4
@@ -135,6 +149,10 @@ req.references = vec!["face.png".into()];
 req.idempotency_key = Some(format!("variant-{id}")); // your own key: a retry never pays twice
 let job = flow.generate(req).await?;                // upload, submit once, poll, download
 let hd = flow.upscale(flowtap::UpscaleRequest { source: job.job_id, scale: flowtap::Scale::P1080, project: None, out: None }).await?;
+let mut img = flowtap::ImageRequest::new("a woman in her 50s, plain wall, daylight"); // 9:16, Nano Banana 3
+img.references = vec!["face.png".into()];
+let made = flow.image(img).await?;               // free; refused unless the catalog says 0
+let left = flow.credits().await?;                // .credits, .refresh_at_rfc3339 (renewal)
 for (id, r) in flow.resume_all(true).await { /* after a restart */ }
 ```
 
@@ -207,9 +225,10 @@ Data lives in `~/.local/share/flowtap/`: `profile/` (the browser profile), `ledg
 | Text to video, Omni 1.2 Flash / Veo 3.1 Lite | `YhhmEf` | measured |
 | Image to video, Veo 3.1 Lite | `eb1hJf` | measured |
 | Image to video, Omni 1.2 Flash | `eb1hJf` | unverified (capture, or `--allow-unverified-shape`) |
-| Video edit, Omni 1.2 Flash | `jIps6` | unverified until `flowtap capture` |
+| Video edit, Omni 1.2 Flash | `jIps6` | measured (captured 2026-12-11, one billed edit accepted) |
 | Reference to video | `MZZa6b` | capture needed |
 | Image upload | `maseQ` | measured |
+| Image generation, Nano Banana | `ogiZ0b` | measured (2026-12-11; free) |
 | Video upload | Flow's own uploader (UI) | measured flow, UI driven |
 | Upscale 1080p / 720p, GIF | `p0UkFb`, `QZasKb` | measured |
 | Credits, catalog, projects, media, poll, result | reads | measured |
@@ -227,6 +246,13 @@ the built-in one.
   and clips over 10 s are not offered on tier 1.
 - Flow keeps 5 reference images per edit (more are silently dropped by Flow), 7 for Omni r2v,
   3 for Veo Lite r2v.
+- The edit request carries the clip's span: `[seconds, nanos]` as Flow lists the clip and an
+  end frame counted at 30 fps (measured on 30 fps clips: 6.1 s -> 183, 10 s -> 300).
+- Image aspects: 1:1, 9:16 and 16:9 are measured (Flow's UI offers more). Only Nano Banana 3
+  was measured; 2.1, 2 Lite and Pro use the same shape and the free-price guard.
+- `capture --auto` drives Flow's desktop layout with class and icon selectors (no visible
+  labels, so the account language does not matter); a Flow redesign shows up as a `ui`
+  error with a screenshot.
 - Video upload drives Flow's toolbar uploader in the page; a UI change there shows up as a
   `ui` error. The upload is cached per file and project.
 - Google may ask the account to "confirm it's you"; flowtap then reports a session error and
