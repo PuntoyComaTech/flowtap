@@ -15,9 +15,12 @@ pub mod config;
 pub mod cookies;
 pub mod error;
 pub mod keystore;
+pub mod ledger;
 pub mod models;
+pub mod mp4;
 pub mod payloads;
 pub mod redact;
+pub mod slots;
 pub mod template;
 pub mod wire;
 
