@@ -254,6 +254,18 @@ impl Flow {
             );
         }
         self.close().await;
+        // Keep the request as Flow sent it (token removed) next to the template, for audits.
+        let raw_dir = self.cfg.templates_dir().join("captures");
+        std::fs::create_dir_all(&raw_dir)?;
+        let raw = redact_tokens(&captured.payload);
+        std::fs::write(
+            raw_dir.join(format!(
+                "{}-{}.raw.json",
+                captured.rpcid,
+                crate::ledger::now_rfc3339().replace(':', "")
+            )),
+            serde_json::to_string_pretty(&raw)?,
+        )?;
         let (mut payload, report) = template::templatize(&captured.payload, &known);
         if captured.rpcid == rpc::EDIT {
             pin_edit_span(&mut payload, &captured.payload);
@@ -311,6 +323,16 @@ impl Flow {
     }
 }
 
+/// A copy of `v` with every reCAPTCHA token replaced by `<TOKEN>`.
+fn redact_tokens(v: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::String(s) if s.starts_with("0cAF") && s.len() > 100 => json!("<TOKEN>"),
+        Value::Array(a) => Value::Array(a.iter().map(redact_tokens).collect()),
+        other => other.clone(),
+    }
+}
+
 /// The clip, references and prompt of an automated edit capture.
 #[derive(Debug, Clone)]
 pub struct AutoEdit {
@@ -334,9 +356,10 @@ fn pin_edit_span(tpl: &mut serde_json::Value, captured: &serde_json::Value) {
         if src[3].is_u64() {
             src[3] = json!("{{SOURCE_END_FRAME}}");
         }
+        // `[seconds, nanos]`; JSPB drops a zero nanos, so a whole-second clip is `[seconds]`.
         if src[6]
             .as_array()
-            .is_some_and(|l| l.len() == 2 && l.iter().all(Value::is_u64))
+            .is_some_and(|l| (1..=2).contains(&l.len()) && l.iter().all(Value::is_u64))
         {
             src[6] = json!("{{SOURCE_LENGTH}}");
         }

@@ -147,15 +147,16 @@ pub fn builtin(mode: Mode, model: Model) -> Option<Template> {
         (Mode::Edit, Model::Omni12Flash) => Some(Template {
             rpc: "jIps6".into(),
             action: "VIDEO_GENERATION".into(),
-            source_path: "/project/{{PROJECT}}/edit/{{SOURCE_MEDIA}}".into(),
-            origin: Origin::Unverified,
-            note: "entry slots 0, 2, 3 and 8 as gflow-cli's request check reads Flow's own jIps6; \
-                   the rest from the measured extend (fZytfe) frame"
+            source_path: "/project/{{PROJECT}}".into(),
+            origin: Origin::Measured,
+            note: "Flow's own jIps6 captured by `capture --auto` (6.1 s and 10 s clips) and sent \
+                   once, accepted and billed as quoted (2026-12-11)"
                 .into(),
             fixed_refs: None,
-            payload: json!([[[[null, "{{SOURCE_WORKFLOW}}"], prompt_doc(), "{{MODEL_KEY}}", "{{ASPECT}}", null,
-                [null, "{{SOURCE_MEDIA}}", null, null, "{{UUID1}}"], null, null,
-                {"$each": "REFS", "item": [null, "{{REF}}"], "empty": null}]], ctx(), ["{{UUID2}}", 1]]),
+            payload: json!([[[[null, "{{SOURCE_WORKFLOW}}", 0, "{{SOURCE_END_FRAME}}", null, [], "{{SOURCE_LENGTH}}"],
+                prompt_doc(), "{{MODEL_KEY}}", "{{ASPECT}}", [null, null, null, null, "{{UUID1}}", "{{UUID2}}"],
+                null, null, null, {"$each": "REFS", "item": [null, "{{REF}}"], "empty": null}, null, null, null, [4]]],
+                ctx(), ["{{UUID3}}", 2]]),
         }),
         _ => None,
     }
@@ -267,7 +268,12 @@ fn render_node(
                     let (secs, nanos) = vars
                         .source_length
                         .ok_or_else(|| missing("the source clip's length"))?;
-                    json!([secs, nanos])
+                    // JSPB leaves a zero nanos out (measured: a 10 s clip is `[10]`).
+                    if nanos == 0 {
+                        json!([secs])
+                    } else {
+                        json!([secs, nanos])
+                    }
                 }
                 "SOURCE_END_FRAME" => json!(source_end_frame(
                     vars.source_length
@@ -530,19 +536,35 @@ mod tests {
     #[test]
     fn edit_builtin_renders() {
         let t = builtin(Mode::Edit, Model::Omni12Flash).unwrap();
-        assert_eq!(t.origin, Origin::Unverified);
-        let p = t.render(&vars()).unwrap();
+        assert_eq!(t.origin, Origin::Measured);
+        let mut v = vars();
+        v.source_length = Some((6, 100_000_000));
+        let p = t.render(&v).unwrap();
         let entry = &p[0][0];
-        assert_eq!(entry[0], json!([null, "SW"]));
+        assert_eq!(
+            entry[0],
+            json!([null, "SW", 0, 183, null, [], [6, 100_000_000]])
+        );
         assert_eq!(entry[1], json!([null, null, [[["swap the person"]]]]));
         assert_eq!(entry[2], json!("macaron_cookie_edit_360p"));
         assert_eq!(entry[3], json!(1));
         assert_eq!(entry[8], json!([[null, "R1"], [null, "R2"]]));
+        assert_eq!(entry[12], json!([4]));
         assert_eq!(p[1][10], json!(["T", 1]));
-        assert_eq!(t.render_source_path(&vars()), "/project/P/edit/SM");
+        assert_eq!(p[2][1], json!(2));
+        assert_eq!(t.render_source_path(&v), "/project/P");
         // Client ids are fresh UUIDs.
-        assert!(crate::wire::is_uuid(entry[5][4].as_str().unwrap()));
-        assert_ne!(entry[5][4], p[2][0]);
+        assert!(crate::wire::is_uuid(entry[4][4].as_str().unwrap()));
+        assert_ne!(entry[4][4], p[2][0]);
+        // A whole-second clip goes out as JSPB does it: no zero nanos.
+        v.source_length = Some((10, 0));
+        assert_eq!(
+            t.render(&v).unwrap()[0][0][0],
+            json!([null, "SW", 0, 300, null, [], [10]])
+        );
+        // Without the clip's length the request is not built.
+        v.source_length = None;
+        assert!(t.render(&v).is_err());
     }
 
     #[test]
@@ -550,6 +572,7 @@ mod tests {
         let t = builtin(Mode::Edit, Model::Omni12Flash).unwrap();
         let mut v = vars();
         v.refs.clear();
+        v.source_length = Some((6, 0));
         assert_eq!(t.render(&v).unwrap()[0][0][8], Value::Null);
     }
 

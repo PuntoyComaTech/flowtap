@@ -111,9 +111,10 @@ pub async fn upload_video(page: &Page, project_id: &str, path: &Path) -> Result<
     .await?;
 
     let result = async {
-        if page.eval(CLICK_ADD_JS).await?.as_str() != Some("ok") {
-            return Err(Error::Ui("Flow's toolbar add button was not found (UI changed?)".into()));
-        }
+        // The project page renders its toolbar a moment after navigation.
+        poll_js(page, CLICK_ADD_JS, "ok", Duration::from_secs(20))
+            .await
+            .map_err(|_| Error::Ui("Flow's toolbar add button was not found (UI changed?)".into()))?;
         poll_js(page, CLICK_UPLOAD_ITEM_JS, "ok", Duration::from_secs(8)).await?;
         let chooser = Cdp::wait_event(&mut events, "Page.fileChooserOpened", Some(&page.session_id), Duration::from_secs(10), |_| true).await?;
         let node = chooser.get("backendNodeId").and_then(Value::as_i64).ok_or_else(|| Error::Ui("file chooser without an input node".into()))?;
