@@ -255,12 +255,38 @@ pub fn is_uuid(s: &str) -> bool {
     uuid_re().is_match(s)
 }
 
-/// Whether a (form-encoded) request body carries a reCAPTCHA Enterprise token.
+/// Whether `s` looks like a reCAPTCHA Enterprise token (long, no spaces).
+#[must_use]
+pub fn looks_like_token(s: &str) -> bool {
+    s.len() > 100 && !s.contains(char::is_whitespace)
+}
+
+/// Whether a payload carries a token the way Flow sends one: a `[token, 1]` pair anywhere
+/// (arrays and objects are searched).
+#[must_use]
+pub fn has_token_pair(v: &Value) -> bool {
+    match v {
+        Value::Array(a) => {
+            (a.len() == 2 && a[1] == Value::from(1) && a[0].as_str().is_some_and(looks_like_token))
+                || a.iter().any(has_token_pair)
+        }
+        Value::Object(o) => o.values().any(has_token_pair),
+        _ => false,
+    }
+}
+
+/// Whether a (form-encoded) request body carries a reCAPTCHA Enterprise token: a
+/// `[token, 1]` pair in any decoded call, or, for a body flowtap cannot decode, anything
+/// token-shaped at all (fails closed).
 ///
 /// # Panics
 /// Never: the pattern is a constant that compiles.
 #[must_use]
 pub fn carries_token(body: &str) -> bool {
+    let calls = decode_body(body);
+    if !calls.is_empty() {
+        return calls.iter().any(|(_, p)| has_token_pair(p));
+    }
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re =
         RE.get_or_init(|| regex::Regex::new(r"0cAF[A-Za-z0-9_-]{100,}").expect("static regex"));
@@ -821,8 +847,29 @@ mod tests {
     #[test]
     fn tokens_and_lengths() {
         let tok = format!("0cAF{}", "x".repeat(120));
+        // Undecodable body: anything token-shaped counts.
         assert!(carries_token(&format!("f.req=%5B%22{tok}%22%5D&at=y")));
         assert!(!carries_token("f.req=%5B%5D&at=y"));
+        // Decodable body: only a [token, 1] pair counts, wherever it sits.
+        let freq = |payload: &Value| {
+            let outer = json!([[["jIps6", payload.to_string(), null, "generic"]]]);
+            format!(
+                "f.req={}&at=y",
+                url::form_urlencoded::byte_serialize(outer.to_string().as_bytes())
+                    .collect::<String>()
+            )
+        };
+        assert!(carries_token(&freq(&json!([
+            [1],
+            [null, 22, [tok.clone(), 1]]
+        ]))));
+        assert!(carries_token(&freq(&json!([{"ctx": [tok.clone(), 1]}]))));
+        // A long base64 image (no pair) is not a token.
+        assert!(!carries_token(&freq(&json!([
+            [null, 22],
+            "A".repeat(500),
+            "image/png"
+        ]))));
         let wf = "913f2f73-c225-4d30-8455-d3e43f437484";
         // As Zzl0ze lists an uploaded clip once Flow has processed it.
         let frame = json!([

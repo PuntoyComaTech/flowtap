@@ -416,10 +416,19 @@ async fn press_escape(page: &Page) -> Result<()> {
     Ok(())
 }
 
-/// Token-bearing requests known to be free (uploads, Nano Banana images).
-const FREE_TOKENED: [&str; 2] = [
+/// Token-bearing requests known to be free (uploads, Nano Banana images). Only a manual
+/// capture exempts them; an automated one exempts nothing.
+pub const FREE_TOKENED: [&str; 2] = [
     crate::payloads::rpc::UPLOAD_IMAGE,
     crate::payloads::rpc::IMAGE,
+];
+
+/// Batchexecute RPCs Flow's page sends that read or log and never spend (seen 2026-12-11).
+/// Only consulted for a request flowtap cannot decode.
+pub const KNOWN_READS: [&str; 22] = [
+    "nzlxg", "HTrJv", "UpteDb", "Zzl0ze", "ngNC2", "jwpduf", "as29s", "o30O0e", "cPZSdc", "Yizz8d",
+    "QLXvEd", "NfrxTb", "KV2T2d", "xI9TVb", "WuwhI", "LPzVkd", "tRARke", "qJcgMc", "mrlkwd",
+    "yBhWQ", "ve2Lsc", "DTaVef",
 ];
 
 /// One request Flow's app tried to send while capturing.
@@ -430,14 +439,80 @@ pub struct CapturedCall {
     pub source_path: Option<String>,
 }
 
-/// Pause every batchexecute request of `page`; return the first billed submit. Non-billed
-/// requests continue untouched. The billed one is aborted (`abort = true`, nothing spent) or
-/// let through (the owner's own click spends as usual).
+/// What a capture does with one paused batchexecute request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict {
+    /// Not a submit: let it continue.
+    Pass,
+    /// The submit to learn (failed when aborting, else continued).
+    Capture { rpcid: String, payload: Value },
+    /// Possibly a submit flowtap cannot read or does not know: fail it and stop.
+    Block { reason: String },
+}
+
+/// The rules a capture classifies requests with.
+#[derive(Debug, Clone, Copy)]
+pub struct CapturePolicy<'a> {
+    /// RPCs that spend credits.
+    pub billed: &'a [&'a str],
+    /// Token-bearing RPCs that may pass.
+    pub free_tokened: &'a [&'a str],
+    /// Cancel the submit (nothing spent) and fail closed on anything unclear.
+    pub abort: bool,
+}
+
+/// Classify one paused request from its decoded calls, the URL's `rpcids` and the raw body.
+/// With `abort`, anything that may spend and is not clearly the submit is blocked.
+#[must_use]
+pub fn classify(
+    calls: &[(String, Value)],
+    url_rpcids: &str,
+    body: &str,
+    policy: &CapturePolicy<'_>,
+) -> Verdict {
+    if calls.is_empty() {
+        if !policy.abort {
+            return Verdict::Pass;
+        }
+        let named: Vec<&str> = url_rpcids.split(',').filter(|r| !r.is_empty()).collect();
+        if crate::wire::carries_token(body) {
+            return Verdict::Block {
+                reason: format!("an undecodable request carrying a reCAPTCHA token ({url_rpcids})"),
+            };
+        }
+        if let Some(r) = named.iter().find(|r| policy.billed.contains(r)) {
+            return Verdict::Block {
+                reason: format!("an undecodable request to the billed RPC {r}"),
+            };
+        }
+        if named.is_empty() || named.iter().any(|r| !KNOWN_READS.contains(r)) {
+            return Verdict::Block {
+                reason: format!("an undecodable request to an unknown RPC ({url_rpcids})"),
+            };
+        }
+        return Verdict::Pass;
+    }
+    let hit = calls.iter().find(|(r, p)| {
+        policy.billed.contains(&r.as_str())
+            || (crate::wire::has_token_pair(p) && !policy.free_tokened.contains(&r.as_str()))
+    });
+    match hit {
+        Some((rpcid, payload)) => Verdict::Capture {
+            rpcid: rpcid.clone(),
+            payload: payload.clone(),
+        },
+        None => Verdict::Pass,
+    }
+}
+
+/// Pause every batchexecute request of `page` and return the submit `classify` picks. Other
+/// requests continue. The submit is failed in the browser (`abort`, nothing spent) or let
+/// through. On a timeout, missed events or any error the page is closed BEFORE the request
+/// interception is lifted, so nothing held can leave.
 pub async fn capture_billed(
     page: &Page,
-    abort: bool,
+    policy: &CapturePolicy<'_>,
     timeout: Duration,
-    billed: &[&str],
     trigger: Option<&str>,
 ) -> Result<CapturedCall> {
     let mut events = page.cdp().events();
@@ -446,29 +521,51 @@ pub async fn capture_billed(
         json!({ "patterns": [{ "urlPattern": "*batchexecute*", "requestStage": "Request" }] }),
     )
     .await?;
+    let out = watch_paused(page, &mut events, policy, timeout, trigger).await;
+    if out.is_ok() {
+        let _ = page.call("Fetch.disable", json!({})).await;
+    } else {
+        page.close().await;
+    }
+    out
+}
+
+async fn watch_paused(
+    page: &Page,
+    events: &mut tokio::sync::broadcast::Receiver<crate::cdp::Event>,
+    policy: &CapturePolicy<'_>,
+    timeout: Duration,
+    trigger: Option<&str>,
+) -> Result<CapturedCall> {
+    use tokio::sync::broadcast::error::RecvError;
     if let Some(script) = trigger {
-        let clicked = page.eval(script).await;
-        if !matches!(clicked.as_ref().map(|v| v.as_str()), Ok(Some("ok"))) {
-            let _ = page.call("Fetch.disable", json!({})).await;
+        let clicked = page.eval(script).await?;
+        if clicked.as_str() != Some("ok") {
             return Err(Error::Ui(format!(
-                "Flow's generate button did not respond ({})",
-                clicked.map_or_else(|e| e.to_string(), |v| v.to_string())
+                "Flow's generate button did not respond ({clicked})"
             )));
         }
     }
     let deadline = tokio::time::Instant::now() + timeout;
-    let out = loop {
+    loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            break Err(Error::Timeout {
+            return Err(Error::Timeout {
                 detail: "no submit was made in Flow's window".into(),
                 charged: crate::error::Charged::No,
             });
         }
         let ev = match tokio::time::timeout(remaining, events.recv()).await {
             Ok(Ok(ev)) => ev,
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) | Err(_) => continue,
-            Ok(Err(_)) => break Err(Error::Browser("DevTools connection closed".into())),
+            Err(_) => continue,
+            Ok(Err(RecvError::Lagged(_))) => {
+                return Err(Error::Browser(
+                    "missed DevTools events while capturing; the page is closed so nothing held is sent".into(),
+                ));
+            }
+            Ok(Err(RecvError::Closed)) => {
+                return Err(Error::Browser("DevTools connection closed".into()));
+            }
         };
         if ev.method != "Fetch.requestPaused" || ev.session_id.as_deref() != Some(&page.session_id)
         {
@@ -484,59 +581,45 @@ pub async fn capture_billed(
             .params
             .pointer("/request/url")
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let body = request_body(&ev.params);
-        let calls = crate::wire::decode_body(&body);
-        let parsed = url::Url::parse(&url).ok();
-        let url_rpc = parsed
-            .as_ref()
-            .and_then(|u| {
+            .unwrap_or_default();
+        let parsed = url::Url::parse(url).ok();
+        let query = |name: &str| {
+            parsed.as_ref().and_then(|u| {
                 u.query_pairs()
-                    .find(|(k, _)| k == "rpcids")
+                    .find(|(k, _)| k == name)
                     .map(|(_, v)| v.into_owned())
             })
-            .unwrap_or_default();
-        let source_path = parsed.as_ref().and_then(|u| {
-            u.query_pairs()
-                .find(|(k, _)| k == "source-path")
-                .map(|(_, v)| v.into_owned())
-        });
-        // Any other request that carries a reCAPTCHA token is a submit flowtap does not know
-        // to be free: it is held like a billed one, never let through unseen.
-        let tokened = crate::wire::carries_token(&body);
-        let hit = calls.into_iter().find(|(r, _)| {
-            billed.contains(&r.as_str())
-                || (billed.contains(&url_rpc.as_str()) && url_rpc == *r)
-                || (tokened && !FREE_TOKENED.contains(&r.as_str()))
-        });
-        match hit {
-            Some((rpcid, payload)) => {
-                let method = if abort {
-                    "Fetch.failRequest"
+        };
+        let url_rpc = query("rpcids").unwrap_or_default();
+        let source_path = query("source-path");
+        let body = request_body(&ev.params);
+        let calls = crate::wire::decode_body(&body);
+        let fail = json!({ "requestId": request_id, "errorReason": "Aborted" });
+        let pass = json!({ "requestId": request_id });
+        match classify(&calls, &url_rpc, &body, policy) {
+            Verdict::Pass => {
+                page.call("Fetch.continueRequest", pass).await?;
+            }
+            Verdict::Capture { rpcid, payload } => {
+                if policy.abort {
+                    page.call("Fetch.failRequest", fail).await?;
                 } else {
-                    "Fetch.continueRequest"
-                };
-                let params = if abort {
-                    json!({ "requestId": request_id, "errorReason": "Aborted" })
-                } else {
-                    json!({ "requestId": request_id })
-                };
-                page.call(method, params).await?;
-                break Ok(CapturedCall {
+                    page.call("Fetch.continueRequest", pass).await?;
+                }
+                return Ok(CapturedCall {
                     rpcid,
                     payload,
                     source_path,
                 });
             }
-            None => {
-                page.call("Fetch.continueRequest", json!({ "requestId": request_id }))
-                    .await?;
+            Verdict::Block { reason } => {
+                page.call("Fetch.failRequest", fail).await?;
+                return Err(Error::Ui(format!(
+                    "blocked {reason}; it was failed in the browser, nothing was sent"
+                )));
             }
         }
-    };
-    let _ = page.call("Fetch.disable", json!({})).await;
-    out
+    }
 }
 
 fn request_body(params: &Value) -> String {
@@ -590,5 +673,93 @@ mod tests {
         assert_eq!(request_body(&p), "f.req=x&at=y");
         let p = json!({"request": {"postData": "a=b"}});
         assert_eq!(request_body(&p), "a=b");
+    }
+
+    fn tok() -> String {
+        format!("0cAF{}", "t".repeat(200))
+    }
+
+    const AUTO: CapturePolicy<'static> = CapturePolicy {
+        billed: &crate::payloads::rpc::BILLED,
+        free_tokened: &[],
+        abort: true,
+    };
+    const MANUAL: CapturePolicy<'static> = CapturePolicy {
+        billed: &crate::payloads::rpc::BILLED,
+        free_tokened: &FREE_TOKENED,
+        abort: true,
+    };
+
+    #[test]
+    fn billed_submit_is_captured() {
+        let calls = vec![("jIps6".to_string(), json!([[1], [null, 22, [tok(), 1]]]))];
+        assert!(matches!(
+            classify(&calls, "jIps6", "", &AUTO),
+            Verdict::Capture { rpcid, .. } if rpcid == "jIps6"
+        ));
+    }
+
+    #[test]
+    fn unknown_tokened_submit_is_captured_never_passed() {
+        let calls = vec![("zzNew1".to_string(), json!([{"ctx": [tok(), 1]}]))];
+        assert!(matches!(
+            classify(&calls, "zzNew1", "", &AUTO),
+            Verdict::Capture { .. }
+        ));
+    }
+
+    #[test]
+    fn free_tokened_rpcs_pass_only_in_a_manual_capture() {
+        let calls = vec![(
+            "ogiZ0b".to_string(),
+            json!([null, [[null, 22, [tok(), 1]]]]),
+        )];
+        assert_eq!(classify(&calls, "ogiZ0b", "", &MANUAL), Verdict::Pass);
+        assert!(matches!(
+            classify(&calls, "ogiZ0b", "", &AUTO),
+            Verdict::Capture { .. }
+        ));
+    }
+
+    #[test]
+    fn reads_pass() {
+        let calls = vec![("nzlxg".to_string(), json!([]))];
+        assert_eq!(classify(&calls, "nzlxg", "", &AUTO), Verdict::Pass);
+        // A long base64 string that is not a [token, 1] pair is not a token.
+        let upload = vec![("Zzl0ze".to_string(), json!(["projects/P", "A".repeat(400)]))];
+        assert_eq!(classify(&upload, "Zzl0ze", "", &AUTO), Verdict::Pass);
+    }
+
+    #[test]
+    fn undecodable_requests_fail_closed_when_aborting() {
+        let body = format!("garbage={}", tok());
+        assert!(matches!(
+            classify(&[], "nzlxg", &body, &AUTO),
+            Verdict::Block { .. }
+        ));
+        assert!(matches!(
+            classify(&[], "jIps6", "x=1", &AUTO),
+            Verdict::Block { .. }
+        ));
+        assert!(matches!(
+            classify(&[], "zzNew1", "x=1", &AUTO),
+            Verdict::Block { .. }
+        ));
+        assert!(matches!(
+            classify(&[], "", "x=1", &AUTO),
+            Verdict::Block { .. }
+        ));
+        assert!(matches!(
+            classify(&[], "nzlxg,jIps6", "x=1", &AUTO),
+            Verdict::Block { .. }
+        ));
+        // A known read the page sends with an empty body passes.
+        assert_eq!(classify(&[], "nzlxg", "x=1", &AUTO), Verdict::Pass);
+        // Without abort (the owner's own let-through), nothing is blocked.
+        let let_through = CapturePolicy {
+            abort: false,
+            ..AUTO
+        };
+        assert_eq!(classify(&[], "jIps6", "x=1", &let_through), Verdict::Pass);
     }
 }

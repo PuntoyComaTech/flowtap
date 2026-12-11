@@ -85,7 +85,12 @@ impl Flow {
             },
             timeout.as_secs()
         );
-        let captured = crate::ui::capture_billed(&page, abort, timeout, &rpc::BILLED, None).await;
+        let policy = crate::ui::CapturePolicy {
+            billed: &rpc::BILLED,
+            free_tokened: &crate::ui::FREE_TOKENED,
+            abort,
+        };
+        let captured = crate::ui::capture_billed(&page, &policy, timeout, None).await;
         let captured = match captured {
             Ok(c) => c,
             Err(e) => {
@@ -176,9 +181,14 @@ impl Flow {
             Ok(()) => {
                 crate::ui::capture_billed(
                     &page,
-                    true,
+                    // An automated capture exempts nothing: any other token-bearing
+                    // request is held and refused too.
+                    &crate::ui::CapturePolicy {
+                        billed: &rpc::BILLED,
+                        free_tokened: &[],
+                        abort: true,
+                    },
                     timeout,
-                    &rpc::BILLED,
                     Some(crate::ui::CLICK_GENERATE_JS),
                 )
                 .await
@@ -316,8 +326,19 @@ impl Flow {
 fn redact_tokens(v: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     match v {
-        Value::String(s) if s.starts_with("0cAF") && s.len() > 100 => json!("<TOKEN>"),
+        Value::Array(a)
+            if a.len() == 2
+                && a[1] == json!(1)
+                && a[0].as_str().is_some_and(crate::wire::looks_like_token) =>
+        {
+            json!(["<TOKEN>", 1])
+        }
         Value::Array(a) => Value::Array(a.iter().map(redact_tokens).collect()),
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .map(|(k, v)| (k.clone(), redact_tokens(v)))
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
