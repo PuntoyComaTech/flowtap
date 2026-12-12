@@ -235,6 +235,24 @@ pub fn file_sha256(bytes: &[u8]) -> String {
     hex(Sha256::digest(bytes).iter())
 }
 
+/// Hash a file without buffering the entire video.
+///
+/// # Errors
+/// Returns the file open or read error.
+pub(crate) fn path_sha256(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = vec![0; 64 * 1024];
+    let mut hash = Sha256::new();
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(hex(hash.finalize().iter()));
+        }
+        hash.update(&buf[..n]);
+    }
+}
+
 fn hex<'a>(bytes: impl Iterator<Item = &'a u8>) -> String {
     use std::fmt::Write;
     bytes.fold(String::new(), |mut s, b| {

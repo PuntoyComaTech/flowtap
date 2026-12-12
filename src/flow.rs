@@ -280,11 +280,9 @@ impl Input {
             return Ok(Input::Media(s.to_lowercase()));
         }
         let path = PathBuf::from(s);
-        let bytes = std::fs::read(&path).map_err(|e| Error::InvalidInput(format!("{s}: {e}")))?;
-        Ok(Input::File {
-            path,
-            sha: file_sha256(&bytes),
-        })
+        let sha = crate::ledger::path_sha256(&path)
+            .map_err(|e| Error::InvalidInput(format!("{s}: {e}")))?;
+        Ok(Input::File { path, sha })
     }
     fn key(&self) -> String {
         match self {
@@ -955,9 +953,10 @@ impl Flow {
         project: &str,
     ) -> Result<crate::ui::UploadedVideo> {
         self.require_upload_terms()?;
-        let bytes = tokio::fs::read(path).await?;
-        let sha = file_sha256(&bytes);
-        drop(bytes);
+        let source = path.to_owned();
+        let sha = tokio::task::spawn_blocking(move || crate::ledger::path_sha256(&source))
+            .await
+            .map_err(|e| Error::InvalidInput(e.to_string()))??;
         if let Some((media, Some(wf))) = self.ledger.upload_lookup(&sha, project)? {
             return Ok(crate::ui::UploadedVideo {
                 media_id: media,
@@ -1353,11 +1352,13 @@ impl Flow {
         out: Option<&Path>,
     ) -> Result<JobResult> {
         if download {
-            let have = j
-                .output_path
-                .as_deref()
-                .map(PathBuf::from)
-                .filter(|p| p.exists());
+            let have = j.output_path.as_deref().map(PathBuf::from).filter(|p| {
+                if j.kind == "gif" {
+                    p.metadata().is_ok_and(|m| m.len() > 0)
+                } else {
+                    crate::mp4::read_file(p).ok().flatten().is_some()
+                }
+            });
             match (have, out) {
                 (Some(src), Some(dst)) if src != dst => {
                     if let Some(dir) = dst.parent() {
@@ -1370,7 +1371,15 @@ impl Flow {
                 }
                 (Some(_), _) => {}
                 (None, _) => {
-                    if let (Some(wf), Some(project)) = (j.workflow_id.clone(), j.project_id.clone())
+                    if j.kind == "gif" {
+                        return Err(Error::NotFound("GIF missing, export it again".into()));
+                    }
+                    let (Some(wf), Some(project)) = (j.workflow_id.clone(), j.project_id.clone())
+                    else {
+                        return Err(Error::NotFound(
+                            "cached video invalid and no workflow available".into(),
+                        ));
+                    };
                     {
                         let path = self.output_path(&j, out);
                         let saved = self.download_workflow(&wf, &project, &path, None).await?;
@@ -1709,6 +1718,12 @@ impl Flow {
                 detail: format!("download size {written} != expected {n}"),
                 charged: Charged::No,
             });
+        }
+        if crate::mp4::read_file(&tmp)?.is_none() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(Error::WireFormat(
+                "incomplete or invalid downloaded video".into(),
+            ));
         }
         tokio::fs::rename(&tmp, out).await?;
         Ok(out.to_path_buf())
@@ -2330,12 +2345,13 @@ impl Flow {
             })
             .map_or(0, |t| t.unix_timestamp() - 120);
         let prompt = job.request.get("prompt").and_then(Value::as_str);
-        let found = wire::find_records(&frame).into_iter().find(|r| {
-            r.model_key == job.model_key
-                && r.created.unwrap_or(0) >= since
-                && (prompt.is_none() || r.prompt.as_deref() == prompt)
-        });
-        Ok(found)
+        unique_match(
+            wire::find_records(&frame),
+            project,
+            job.model_key.as_deref(),
+            prompt,
+            since,
+        )
     }
 
     /// Resume every job left running by an earlier process.
@@ -2448,6 +2464,30 @@ fn after_send(e: Error) -> Error {
             detail: crate::redact::redact(&other.to_string()),
         },
     }
+}
+
+fn unique_match(
+    records: Vec<Record>,
+    project: &str,
+    model: Option<&str>,
+    prompt: Option<&str>,
+    since: i64,
+) -> Result<Option<Record>> {
+    let mut found = records.into_iter().filter(|r| {
+        r.project_id == project
+            && r.model_key.as_deref() == model
+            && r.created.unwrap_or(0) >= since
+            && (prompt.is_none() || r.prompt.as_deref() == prompt)
+    });
+    let Some(first) = found.next() else {
+        return Ok(None);
+    };
+    if found.any(|r| r.workflow_id != first.workflow_id) {
+        return Err(Error::Indeterminate {
+            detail: "multiple matching clips; review the project before resuming".into(),
+        });
+    }
+    Ok(Some(first))
 }
 
 /// A clip length in whole seconds, 1-60 (what the edit key and quote are priced on).
@@ -2829,6 +2869,74 @@ mod tests {
         ]);
         std::fs::write(&jpg, &j).unwrap();
         assert_eq!(image_size(&jpg).unwrap(), (1280, 720));
+    }
+
+    #[test]
+    fn reconciliation_refuses_multiple_matching_takes() {
+        let clip = |name: &str| Record {
+            project_id: "p".into(),
+            workflow_id: name.into(),
+            media_id: "m".into(),
+            status: None,
+            size_bytes: None,
+            error_code: None,
+            error_message: None,
+            model_key: Some("omni".into()),
+            aspect_slot: None,
+            prompt: Some("same prompt".into()),
+            created: Some(25),
+            has_media_info: true,
+        };
+        let recover = |v| unique_match(v, "p", Some("omni"), Some("same prompt"), 20);
+        assert!(matches!(
+            recover(vec![clip("one"), clip("two")]),
+            Err(Error::Indeterminate { .. })
+        ));
+        let mut wrong = clip("other");
+        wrong.project_id = "elsewhere".into();
+        assert_eq!(
+            recover(vec![wrong, clip("one"), clip("one")]).unwrap(),
+            Some(clip("one"))
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_cached_file_is_never_a_successful_download() {
+        let tmp = tempfile::tempdir().unwrap();
+        let flow = Flow::open(Config {
+            data_dir: tmp.path().to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let Begin::Submit(row) = flow
+            .ledger
+            .begin(
+                &NewJob {
+                    key: "cache-test",
+                    kind: "edit",
+                    project_id: Some("demo"),
+                    model_key: None,
+                    request: &json!({}),
+                    quote: Some(5),
+                },
+                10,
+                10,
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        let file = tmp.path().join("clip.mp4");
+        std::fs::write(&file, []).unwrap();
+        flow.ledger.mark_done(&row.id, file.to_str(), None).unwrap();
+        assert!(matches!(
+            flow.resume_job(&row.id, true, None).await,
+            Err(Error::NotFound(_))
+        ));
+        std::fs::write(&file, crate::mp4::synth(4000, 360, 640)).unwrap();
+        assert!(flow.resume_job(&row.id, true, None).await.unwrap().reused);
+        assert_eq!(flow.job(&row.id).unwrap().attempts, 0);
     }
 
     #[test]

@@ -93,10 +93,55 @@ pub fn read(data: &[u8]) -> Option<Mp4Info> {
     })
 }
 
-/// Read only the head and tail of a file (moov is at one end) to get its info.
+/// Walk top-level boxes by offset. Skip media payloads and reject truncated files.
+/// Only the movie metadata is buffered, up to 16 MiB for a short clip.
 pub fn read_file(path: &std::path::Path) -> std::io::Result<Option<Mp4Info>> {
-    let data = std::fs::read(path)?;
-    Ok(read(&data))
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    let mut pos = 0;
+    let mut info = None;
+    let mut media = false;
+    while pos < len {
+        if len - pos < 8 {
+            return Ok(None);
+        }
+        f.seek(SeekFrom::Start(pos))?;
+        let mut h = [0; 8];
+        f.read_exact(&mut h)?;
+        let (header, size) = match be32(&h, 0) {
+            Some(0) => (8, len - pos),
+            Some(1) if len - pos >= 16 => {
+                let mut extended = [0; 8];
+                f.read_exact(&mut extended)?;
+                (16, u64::from_be_bytes(extended))
+            }
+            Some(n) => (8, u64::from(n)),
+            None => return Ok(None),
+        };
+        if size < header || size > len - pos {
+            return Ok(None);
+        }
+        match &h[4..] {
+            b"moov" => {
+                let Ok(n) = u32::try_from(size - header + 8) else {
+                    return Ok(None);
+                };
+                if n > 16 * 1024 * 1024 {
+                    return Ok(None);
+                }
+                let mut buf = vec![0; n as usize];
+                buf[..4].copy_from_slice(&n.to_be_bytes());
+                buf[4..8].copy_from_slice(b"moov");
+                f.read_exact(&mut buf[8..])?;
+                info = read(&buf);
+            }
+            b"mdat" if size > header => media = true,
+            _ => {}
+        }
+        pos += size;
+    }
+    Ok(info.filter(|i| media && i.width > 0 && i.height > 0 && i.duration_s > 0.0))
 }
 
 #[cfg(test)]
@@ -135,6 +180,26 @@ mod tests {
         let info = read(&f).unwrap();
         assert!((info.duration_s - 8.04).abs() < 1e-9);
         assert_eq!((info.width, info.height), (360, 640));
+    }
+
+    #[test]
+    fn streamed_video_requires_complete_media() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let bytes = synth(4000, 360, 640);
+        for data in [
+            &bytes[..0],
+            &bytes[..bytes.len() - 1],
+            &bytes[..bytes.len() - 24],
+        ] {
+            std::fs::write(f.path(), data).unwrap();
+            assert!(read_file(f.path()).unwrap().is_none());
+        }
+        std::fs::write(f.path(), &bytes).unwrap();
+        assert_eq!(read_file(f.path()).unwrap().unwrap().width, 360);
+        assert_eq!(
+            crate::ledger::path_sha256(f.path()).unwrap(),
+            crate::ledger::file_sha256(&bytes)
+        );
     }
 
     #[test]
