@@ -560,7 +560,17 @@ pub fn submitted_record(text: &str, rpcid: &str) -> Result<Record> {
 /// The original mp4 URL in an `as29s` reply: an https URL whose path is `/video/<id>`.
 #[must_use]
 pub fn original_video_url(text: &str, id: &str) -> Option<String> {
-    let want = format!("/video/{id}");
+    media_url(text, &format!("/video/{id}"))
+}
+
+/// The signed link of a generated image in an `as29s` reply. The link in the generation's own
+/// reply needs the account's cookies (HTTP 302 to sign-in, seen on 2026-12-24).
+#[must_use]
+pub fn original_image_url(text: &str, id: &str) -> Option<String> {
+    media_url(text, &format!("/image/{id}"))
+}
+
+fn media_url(text: &str, want: &str) -> Option<String> {
     for (r, p) in parse_frames(text) {
         if r != "as29s" {
             continue;
@@ -849,6 +859,11 @@ mod tests {
             ]),
         );
         assert_eq!(original_video_url(&text, WF).as_deref(), Some(url.as_str()));
+        assert!(original_image_url(&text, WF).is_none());
+        assert_eq!(
+            original_image_url(&text, "x").as_deref(),
+            Some("https://flow-content.google/image/x")
+        );
         assert!(is_allowed_media_host(&url));
         assert!(!is_allowed_media_host("https://evil.example/video/x"));
         assert!(!is_allowed_media_host("http://flow-content.google/video/x"));

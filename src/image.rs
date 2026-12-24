@@ -265,9 +265,6 @@ pub struct GeneratedImage {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub path: Option<PathBuf>,
-    /// The signed download URL; never serialized (it grants access to the file).
-    #[serde(skip)]
-    pub url: Option<String>,
 }
 
 /// The outcome of an image request.
@@ -356,18 +353,12 @@ pub fn parse_reply(frame: &Value) -> Vec<GeneratedImage> {
                     .and_then(Value::as_u64)
                     .and_then(|v| u32::try_from(v).ok())
             };
-            let url = body
-                .and_then(|b| wire::at(b, &[5, 1]))
-                .or_else(|| body.and_then(|b| wire::at(b, &[0, 13])))
-                .and_then(Value::as_str)
-                .map(str::to_string);
             Some(GeneratedImage {
                 media_id: media_id.to_string(),
                 workflow_id: workflow_id.to_string(),
                 width: dim(0),
                 height: dim(1),
                 path: None,
-                url,
             })
         })
         .collect()
@@ -504,7 +495,16 @@ impl Flow {
         }
         let count = images.len();
         for (i, img) in images.iter_mut().enumerate() {
-            let Some(url) = img.url.clone() else { continue };
+            let (_, text) = self
+                .read(
+                    rpc::RESULT,
+                    payloads::result(&img.media_id),
+                    &format!("/project/{project}"),
+                )
+                .await?;
+            let url = wire::original_image_url(&text, &img.media_id).ok_or_else(|| {
+                Error::WireFormat(format!("as29s named no image for {}", img.media_id))
+            })?;
             let bytes = self.fetch_bytes(&url).await?;
             let ext = extension(payloads::image_mime(&bytes));
             let path = out_path(
@@ -826,15 +826,6 @@ mod tests {
         assert_eq!(imgs[0].media_id, "57ef8de2-7cd7-4f69-83be-4bae88cebbc1");
         assert_eq!(imgs[0].workflow_id, "ac03785c-666b-4981-a210-73b937bda5da");
         assert_eq!((imgs[0].width, imgs[0].height), (Some(1024), Some(1024)));
-        let url = imgs[0].url.as_deref().unwrap();
-        assert!(url.starts_with("https://flow-content.google/image/57ef8de2"));
-        assert!(wire::is_allowed_media_host(url));
-        // The signed URL never reaches JSON output.
-        assert!(
-            !serde_json::to_string(&imgs[0])
-                .unwrap()
-                .contains("flow-content")
-        );
     }
 
     #[test]
@@ -883,7 +874,6 @@ mod tests {
             width: None,
             height: None,
             path: None,
-            url: None,
         };
         let d = Path::new("/dl");
         assert_eq!(
@@ -992,7 +982,6 @@ mod tests {
             width: None,
             height: None,
             path: None,
-            url: None,
         };
         // An existing directory whose name has a dot is still a directory.
         let dotted = dir.path().join("refs.v2");
