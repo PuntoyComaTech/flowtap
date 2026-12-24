@@ -205,6 +205,25 @@ pub fn save(dir: &Path, mode: Mode, model: Model, t: &Template) -> Result<PathBu
     Ok(path)
 }
 
+/// Flow closes a 360p edit entry with `[4]` in slot 12 and a 720p one right after the
+/// references (captured from Flow's UI on 2026-12-11 and 2026-12-24). It refuses a 720p edit
+/// that carries the `[4]`, so the slot follows the model key, not the captured template.
+fn fit_edit_resolution(payload: &mut Value, model_key: &str) {
+    let Some(entry) = payload.pointer_mut("/0/0").and_then(Value::as_array_mut) else {
+        return;
+    };
+    entry.truncate(9);
+    if model_key.ends_with("_360p") {
+        entry.resize(12, Value::Null);
+        entry.push(json!([4]));
+    } else {
+        // JSPB sends no trailing nulls: an edit without references ends earlier.
+        while entry.last() == Some(&Value::Null) {
+            entry.pop();
+        }
+    }
+}
+
 impl Template {
     /// Render with `vars`. Every placeholder must resolve.
     pub fn render(&self, vars: &Vars) -> Result<Value> {
@@ -218,7 +237,11 @@ impl Template {
             )));
         }
         let mut uuids: HashMap<String, String> = HashMap::new();
-        render_node(&self.payload, vars, &mut uuids, None)
+        let mut payload = render_node(&self.payload, vars, &mut uuids, None)?;
+        if self.rpc == crate::payloads::rpc::EDIT {
+            fit_edit_resolution(&mut payload, &vars.model_key);
+        }
+        Ok(payload)
     }
 
     /// Render the `source-path`.
@@ -578,6 +601,32 @@ mod tests {
         // Without the clip's length the request is not built.
         v.source_length = None;
         assert!(t.render(&v).is_err());
+    }
+
+    #[test]
+    fn edit_at_720p_ends_after_the_references() {
+        let mut t = builtin(Mode::Edit, Model::Omni12Flash).unwrap();
+        let mut v = vars();
+        v.model_key = "macaron_cookie_edit".into();
+        v.source_length = Some((8, 830_000_000));
+        let p = t.render(&v).unwrap();
+        let entry = p[0][0].as_array().unwrap();
+        assert_eq!(
+            entry[0],
+            json!([null, "SW", 0, 265, null, [], [8, 830_000_000]])
+        );
+        assert_eq!(entry[8], json!([[null, "R1"], [null, "R2"]]));
+        assert_eq!(entry.len(), 9);
+        // A template captured at 720p still serves 360p.
+        t.payload[0][0].as_array_mut().unwrap().truncate(9);
+        assert_eq!(t.render(&v).unwrap()[0][0].as_array().unwrap().len(), 9);
+        v.model_key = "macaron_cookie_edit_360p".into();
+        let p = t.render(&v).unwrap();
+        assert_eq!(p[0][0].as_array().unwrap().len(), 13);
+        assert_eq!(p[0][0][12], json!([4]));
+        v.model_key = "macaron_cookie_edit".into();
+        v.refs.clear();
+        assert_eq!(t.render(&v).unwrap()[0][0].as_array().unwrap().len(), 5);
     }
 
     #[test]
